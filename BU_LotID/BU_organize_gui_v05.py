@@ -25,7 +25,7 @@ import batch  # noqa: E402
 import bu_image_inputs as inputs  # noqa: E402
 import ui_style as ui  # noqa: E402
 
-VERSION = "v0.9.1"
+VERSION = "v0.9.3"
 APP_TITLE = f"NEOVUE_BU_DATA_정리_{VERSION}"
 SETTINGS_FILENAME = "neovue_bu_data_settings.json"
 LOG_FILENAME = "NEOVUE_BU_DATA_정리_log.txt"

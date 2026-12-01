@@ -13,7 +13,7 @@ import history_db
 import oneclick_inputs as inputs
 from capability import is_constant, summary_line
 
-VERSION = "v1.7.3"
+VERSION = "v1.7.5"
 
 # [설정] 시간 포맷 및 기본 양식 경로
 TIME_FMT = "%Y.%m.%d %H:%M:%S"
