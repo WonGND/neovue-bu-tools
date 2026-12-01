@@ -1,4 +1,4 @@
-"""Tool B v0.9.1 시험 (화면 없이): 시험용 BU/WU 이미지 + 측정 CSV → BU_Image 정리_날짜_시간.xlsx
+"""Tool B v0.9.3 시험 (화면 없이): 시험용 BU/WU 이미지 + 측정 CSV → BU_Image 정리_날짜_시간.xlsx
 사용: python run_tool_b.py <testdata 폴더> <출력 폴더>
 1) 결과 시트는 v0.5와 같은지 (v0.5 = git 이전 버전 코드로 같은 입력 실행해서 비교)
 2) 공정능력 시트: 판정 = 측정 CSV 전체, 정리본 = 이미지 있는 LotID → Tool A와 같은 계산 값
@@ -188,4 +188,4 @@ shutil.copy(data_root / "LMK6DataLog.csv", old_copy / "LMK6DataLog.csv")
 _, log5 = run_quiet(img_root, img_root.parent, 12, 10)
 assert "대상 파일: 1개" in log5, [l for l in log5.splitlines() if "CSV" in l]
 print("v0.8 증분 처리 OK — 재실행 0장 처리 · 바뀐 1장만 · 새로 만든 결과와 같음 · 설정 바꾸면 전부 다시")
-print("Tool B v0.9.1 시험 통과")
+print("Tool B v0.9.3 시험 통과")

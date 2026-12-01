@@ -4,6 +4,7 @@ from __future__ import annotations
 from openpyxl.styles import Font, PatternFill
 from openpyxl.utils import get_column_letter
 
+from bu_sheet_style import apply_default, place_images
 from capability import is_constant, is_invalid_wu
 
 NG_SHEET, MISSING_SHEET = "NG", "누락"
@@ -62,15 +63,13 @@ def add_ng_sheet(wb, rows: list[dict], images_by_key: dict, make_image) -> None:
     for r, row in enumerate(rows, 2):
         for c, v in ((1, row["lot"]), (2, row["reason"]), (3, row["judge"]), (4, row["BU"]), (6, row["WU"])):
             ws.cell(r, c, v)
-        height = 25
+        images = {}
         for kind, value_col, image_col in (("BU", 4, "E"), ("WU", 6, "G")):
             if row["bad"][kind]:
                 ws.cell(r, value_col).fill = BAD_FILL
-            img = make_image(images_by_key.get(row["key"], NO_IMAGES)[kind])
-            if img:
-                ws.add_image(img, f"{image_col}{r}")
-                height = max(height, int(img.height * 0.75))
-        ws.row_dimensions[r].height = height
+            images[image_col] = make_image(images_by_key.get(row["key"], NO_IMAGES)[kind])
+        place_images(ws, r, images)
+    apply_default(ws)
     wb.active = 0
     for sheet in wb.worksheets:                  # 여러 시트가 묶여 선택되지 않게
         sheet.sheet_view.tabSelected = sheet is ws
@@ -84,6 +83,7 @@ def add_missing_sheet(wb, rows: list[tuple[str, str]]) -> None:
     for r, values in enumerate(rows, 2):
         for c, v in enumerate(values, 1):
             ws.cell(r, c, v)
+    apply_default(ws)
     if rows:
         ws.auto_filter.ref = f"A1:B{len(rows) + 1}"
 

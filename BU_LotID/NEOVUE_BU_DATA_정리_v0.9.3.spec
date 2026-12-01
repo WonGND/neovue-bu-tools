@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-# Tool B v0.9.1 — NG·누락 시트 · OneClick과 같은 화면 · 결과 이름 'BU_Image 정리_날짜_시간' · v0.8.1 복사 폴더 없이 원본에서 바로 자르기 · v0.8 처리 속도(바뀐 이미지만 자르기) · v0.6 공정능력(Cp/Cpk) 시트
+# Tool B v0.9.3 — LotID 열 너비 · 가운데 정렬 · NG·누락 시트 · OneClick과 같은 화면 · 결과 이름 'BU_Image 정리_날짜_시간' · v0.8.1 복사 폴더 없이 원본에서 바로 자르기 · v0.8 처리 속도(바뀐 이미지만 자르기) · v0.6 공정능력(Cp/Cpk) 시트
 
 from pathlib import Path
 import _tkinter
@@ -79,7 +79,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name="NEOVUE_BU_DATA_정리_v0.9.1",
+    name="NEOVUE_BU_DATA_정리_v0.9.3",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
