@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-# Tool B v0.8.1 — 복사 폴더 없이 원본에서 바로 자르기 · v0.8 처리 속도(바뀐 이미지만 자르기) · v0.6 공정능력(Cp/Cpk) 시트
+# Tool B v0.9.1 — NG·누락 시트 · OneClick과 같은 화면 · 결과 이름 'BU_Image 정리_날짜_시간' · v0.8.1 복사 폴더 없이 원본에서 바로 자르기 · v0.8 처리 속도(바뀐 이미지만 자르기) · v0.6 공정능력(Cp/Cpk) 시트
 
 from pathlib import Path
 import _tkinter
@@ -12,7 +12,7 @@ project_dir = Path(SPECPATH).resolve()
 common_dir = project_dir.parent / "common"   # v0.6: 공용 모듈(capability, capability_sheet, charts)
 
 # 빌드 전 점검: 빠진 것이 있으면 exe를 만들지 않고 바로 이유를 알려준다
-_missing_files = [m + ".py" for m in ("capability", "capability_sheet", "charts", "ui_style") if not (common_dir / (m + ".py")).exists()]
+_missing_files = [m + ".py" for m in ("batch", "capability", "capability_sheet", "charts", "ui_style") if not (common_dir / (m + ".py")).exists()]
 if _missing_files:
     raise SystemExit("[빌드 중단] common 폴더에 공용 모듈이 없습니다: " + ", ".join(_missing_files)
                      + "\n  압축을 푼 neovue-bu-tools 폴더 구조(BU_LotID·common)를 그대로 두세요.")
@@ -79,7 +79,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name="NEOVUE_BU_DATA_정리_v0.8.1",
+    name="NEOVUE_BU_DATA_정리_v0.9.1",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

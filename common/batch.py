@@ -1,35 +1,77 @@
-"""Tool A '여러 날짜 연속 정리' 선택 창"""
+"""여러 날짜 연속 정리 (Tool A · Tool B 공용): 날짜 폴더 찾기 · 차례로 실행 · 선택 창"""
 from __future__ import annotations
 
 import os
+import re
 import tkinter as tk
+from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-import oneclick_inputs as inputs
 import ui_style as ui
 
 T = ui.T
+SKIP_DIR_PREFIXES = ("BU Image", "BU_Image 정리_이미지", ".")     # 이미지 수천 장이 든 폴더는 훑지 않음
 
 
+# ------------------------------------------------------------------ 날짜 폴더
+def natural_key(text: str) -> list:
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", text)]
+
+
+def scan_folders(root, day_info, depth: int = 2) -> list[dict]:
+    """root 아래(월 폴더 → 날짜 폴더까지)를 훑음. day_info(폴더, 이름, 하위 폴더, 파일) → 날짜 정보 또는 None"""
+    root = Path(root)
+    days = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        rel = Path(dirpath).relative_to(root)
+        level = len(rel.parts)
+        info = day_info(Path(dirpath), rel.as_posix() if level else root.name, list(dirnames), filenames)
+        dirnames[:] = [] if level >= depth else [d for d in dirnames if not d.startswith(SKIP_DIR_PREFIXES)]
+        if info:
+            days.append(info)
+    return sorted(days, key=lambda d: natural_key(d["name"]))
+
+
+def run_days(days, run_day, log, on_day=None, progress=None, stop=None) -> list[dict]:
+    """날짜를 차례로 실행. run_day(날짜, 진행률 함수) → 결과. on_day(순번, 전체, 결과)는 한 날짜가 끝날 때마다"""
+    results, total = [], len(days)
+    for i, day in enumerate(days, 1):
+        if stop and stop():
+            log("연속 정리를 중지했습니다.")
+            break
+        log(f"━━ [{i}/{total}] {day['name']} 시작 · 저장 폴더: {day['folder']}")
+        step = None
+        if progress:
+            def step(pct, text, _i=i, _name=day["name"]):
+                progress((_i - 1 + pct / 100) / total * 100, f"[{_i}/{total}] {_name} · {text}")
+        result = run_day(day, step)
+        results = [*results, result]
+        if on_day:
+            on_day(i, total, result)
+    return results
+
+
+# ------------------------------------------------------------------ 선택 창
 class BatchDialog(tk.Toplevel):
     """상위 폴더를 고르면 날짜 폴더를 찾아 보여 주고, 체크한 날짜 목록을 result로 돌려줌 (취소 = None)"""
 
-    def __init__(self, root, start_dir: str, font: str):
+    def __init__(self, root, start_dir: str, scan):
         super().__init__(root)
         self.title("여러 날짜 연속 정리")
         self.configure(bg=T["app"])
         self.transient(root)
         ui.fit_window(self, 720, 560, 560, 420)
         ui.apply_icon(self)
+        self.scan = scan
         self.result = None
         self.days, self.checked = [], set()
         self.root_dir = start_dir
-        self._build(font)
+        self._build()
         if start_dir:
             self.load(start_dir)
         self.grab_set()
 
-    def _build(self, font):
+    def _build(self):
         bar = ttk.Frame(self, padding=(14, 10), style="Header.TFrame")
         bar.pack(fill="x", side="bottom")
         self.count = ttk.Label(bar, text="", style="HeadInfo.TLabel")
@@ -69,7 +111,7 @@ class BatchDialog(tk.Toplevel):
     def load(self, folder: str):
         self.root_dir = folder
         self.path.configure(text=folder)
-        self.days = inputs.scan_days(folder) if os.path.isdir(folder) else []
+        self.days = self.scan(folder) if os.path.isdir(folder) else []
         self.check(lambda d: d["ready"] and not d["done"])
 
     def check(self, pick):

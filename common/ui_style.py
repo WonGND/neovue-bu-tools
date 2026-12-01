@@ -299,6 +299,25 @@ def help_button(header_frame, command) -> ttk.Button:
     return b
 
 
+def set_entry(entry, value: str) -> None:
+    """입력 칸 값을 바꾸고 뒷부분(날짜·파일 이름)이 보이게"""
+    entry.delete(0, tk.END)
+    entry.insert(0, value)
+    entry.xview_moveto(1)
+
+
+def show_tail(entry) -> None:
+    """긴 경로는 뒷부분부터 보이게 (입력 중일 때는 건드리지 않음)"""
+    def tail(_e=None):
+        try:
+            if entry.focus_get() is not entry:
+                entry.xview_moveto(1)
+        except (KeyError, tk.TclError):            # 목록 팝업이 열려 있거나 창이 닫히는 중
+            pass
+    entry.bind("<Configure>", lambda _e: entry.after_idle(tail), add="+")
+    entry.bind("<FocusOut>", lambda _e: entry.after_idle(tail), add="+")
+
+
 def release_caret(root) -> None:
     """입력 칸 밖을 누르면 깜박이는 커서를 없앰 (기본 tk는 빈 곳·버튼을 눌러도 입력 칸이 커서를 계속 가짐)"""
     inputs = ("TEntry", "Entry", "TCombobox", "TSpinbox", "Spinbox", "Text", "Treeview", "Listbox")
