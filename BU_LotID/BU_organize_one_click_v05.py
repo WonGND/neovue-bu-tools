@@ -22,7 +22,9 @@ _HERE = Path(__file__).resolve().parent
 for _p in (_HERE.parent / "common", _HERE / "common"):
     if _p.exists() and str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
-TOOL_VERSION = "v0.9.1"
+from bu_sheet_style import apply_default, place_images  # noqa: E402
+
+TOOL_VERSION = "v0.9.3"
 DEFAULT_THRESHOLD, DEFAULT_PADDING = 12, 20
 RESULT_PREFIX = "BU_Image 정리_"          # v0.9.0: 결과 엑셀 이름 = BU_Image 정리_날짜_시간.xlsx
 
@@ -399,6 +401,10 @@ def write_excel(records, excel_path: Path, latest_measurements=None, image_width
     ws.title = "결과"
     ws.append(["LotID", "판정", "BU data 수치화", "BU Image", "WU data", "WU Image"])
 
+    # 컬럼 너비 (이미지를 칸 가운데에 넣으려면 먼저 정해야 함)
+    for col, width in zip("ABCDEF", [26, 12, 14, 36, 14, 36]):
+        ws.column_dimensions[col].width = width
+
     latest = latest_measurements or {}
     grouped = {}
     thumbs = {str(rec["dst"]): rec.get("thumb") for rec in records if rec.get("dst") is not None}
@@ -424,14 +430,7 @@ def write_excel(records, excel_path: Path, latest_measurements=None, image_width
         ws.cell(row=row_idx, column=3, value=excel_measurement_value(m.get("black_uniformity", "")))
         ws.cell(row=row_idx, column=5, value=excel_measurement_value(m.get("white_uniformity", "")))
 
-        max_h = 0
-        for col, kind in [("D", "BU"), ("F", "WU")]:
-            xl_img = make_image(grouped[lot_id][kind])
-            if xl_img:
-                ws.add_image(xl_img, f"{col}{row_idx}")
-                max_h = max(max_h, xl_img.height)
-
-        ws.row_dimensions[row_idx].height = max(25, int(max_h * 0.75))
+        place_images(ws, row_idx, {col: make_image(grouped[lot_id][kind]) for col, kind in (("D", "BU"), ("F", "WU"))})
         row_idx += 1
 
     # 조건부 서식
@@ -445,9 +444,7 @@ def write_excel(records, excel_path: Path, latest_measurements=None, image_width
     ws.conditional_formatting.add(f"C2:C{last_row}", CellIsRule(operator="lessThan", formula=[str(BU_SPEC_MIN)], fill=yellow_fill))
     ws.conditional_formatting.add(f"E2:E{last_row}", CellIsRule(operator="lessThan", formula=[str(WU_SPEC_MIN)], fill=yellow_fill))
 
-    # 컬럼 너비
-    for col, width in zip("ABCDEF", [26, 12, 14, 36, 14, 36]):
-        ws.column_dimensions[col].width = width
+    apply_default(ws)                           # v0.9.2: 가운데 정렬 · 가운데 맞춤 · LotID 열 너비가 기본 서식
 
     if extra is not None:                      # v0.6: 공정능력 시트 (실패해도 결과 시트는 저장)
         try:
