@@ -12,7 +12,7 @@ project_dir = Path(SPECPATH).resolve()
 common_dir = project_dir.parent / "common"   # v1.5: 공용 모듈(capability, charts, history_db)
 
 # 빌드 전 점검: 빠진 것이 있으면 exe를 만들지 않고 바로 이유를 알려준다
-_missing_files = [m + ".py" for m in ('capability', 'capability_sheet', 'charts', 'history_db', 'ui_style') if not (common_dir / (m + ".py")).exists()]
+_missing_files = [m + ".py" for m in ('capability', 'capability_sheet', 'charts', 'eeprom', 'history_db', 'ui_style') if not (common_dir / (m + ".py")).exists()]
 if _missing_files:
     raise SystemExit("[빌드 중단] common 폴더에 공용 모듈이 없습니다: " + ", ".join(_missing_files)
                      + "\n  압축을 푼 neovue-bu-tools 폴더 구조(OneClick·Trend·common)를 그대로 두세요.")
@@ -58,7 +58,8 @@ a = Analysis(
     datas=datas,
     hiddenimports=["tkinter", "_tkinter", "pandas", "openpyxl", "numpy",
                    "matplotlib", "matplotlib.backends.backend_agg",
-                   "capability", "capability_sheet", "charts", "history_db", "ui_style"],
+                   "capability", "capability_sheet", "charts", "history_db", "ui_style",
+                   "oneclick_inputs", "oneclick_batch", "eeprom"],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
@@ -82,7 +83,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name="NEOVUE_OneClick_정리_v1.6.2",
+    name="NEOVUE_OneClick_정리_v1.7.1",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
