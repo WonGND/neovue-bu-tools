@@ -299,6 +299,20 @@ def help_button(header_frame, command) -> ttk.Button:
     return b
 
 
+def release_caret(root) -> None:
+    """입력 칸 밖을 누르면 깜박이는 커서를 없앰 (기본 tk는 빈 곳·버튼을 눌러도 입력 칸이 커서를 계속 가짐)"""
+    inputs = ("TEntry", "Entry", "TCombobox", "TSpinbox", "Spinbox", "Text", "Treeview", "Listbox")
+
+    def click(e):
+        try:
+            if e.widget.winfo_class() not in inputs:
+                e.widget.winfo_toplevel().focus_set()
+        except (AttributeError, tk.TclError):      # 닫힌 창·목록 팝업 등
+            pass
+    root.bind_all("<Button-1>", click, add="+")
+    root.bind_class("TEntry", "<FocusOut>", lambda e: e.widget.selection_clear(), add="+")
+
+
 class ProgressButton(tk.Canvas):
     """큰 실행 버튼. 누르면 command, 실행 중에는 버튼이 왼쪽부터 채워지며 % · 단계 표시, 끝나면 초록 완료.
     (트렌드 v0.6에서 시작 → 세 툴 공용)"""

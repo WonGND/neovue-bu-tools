@@ -30,7 +30,7 @@ import charts as CHARTS  # noqa: E402
 import history_db as db  # noqa: E402
 from capability import SPECS, capability, grade, is_constant, is_invalid_wu  # noqa: E402
 
-VERSION = "v0.8"
+VERSION = "v0.8.2"
 FONT = "맑은 고딕"
 DEFAULT_SETTINGS = {
     "bu_sigma_increase_pct": 20.0,      # 직전 이벤트 대비 BU σ 증가 경고(%)
@@ -42,7 +42,7 @@ DEFAULT_SETTINGS = {
     "gcs": 0.005,
 }
 TEMPLATE_COLS = {"LotID": 3, "Red_X": 6, "Red_Y": 7, "Green_X": 8, "Green_Y": 9, "Blue_X": 10, "Blue_Y": 11,
-                 "White_x": 13, "White_y": 14, "White_LV": 15, "Black_LV": 16, "WU": 19, "BU": 20, "EEPROM_59": 27}
+                 "White_x": 13, "White_y": 14, "White_LV": 15, "Black_LV": 16, "WU": 19, "BU": 20, "EEPROM_값": 27}
 _thin = Side(style="thin", color="CBD5E1")
 _BOX = Border(left=_thin, right=_thin, top=_thin, bottom=_thin)
 _HEAD = PatternFill("solid", fgColor="1E3A5F")
@@ -91,7 +91,7 @@ def parse_daily_file(path) -> dict:
     wb.close()
     df = pd.DataFrame(recs, columns=list(TEMPLATE_COLS))
     for c in df.columns:
-        if c not in ("LotID", "EEPROM_59"):
+        if c not in ("LotID", "EEPROM_값"):
             df[c] = pd.to_numeric(df[c], errors="coerce")
     df["CR"] = df["White_LV"] / df["Black_LV"]
     d = date_from_filename(path) or datetime.fromtimestamp(os.path.getmtime(path)).date()
@@ -111,7 +111,7 @@ def rows_for_db(parsed: dict, meas_date: date, path, manual_event: str = "") -> 
     df["출처"] = db.UPLOAD_SOURCE
     df["원본파일"] = Path(path).name
     df["Tool"] = f"BU_TREND {VERSION}"
-    df["EEPROM_59"] = df["EEPROM_59"].astype(str)
+    df["EEPROM_값"] = df["EEPROM_값"].map(lambda v: None if pd.isna(v) else str(v)).astype(object)   # 빈 값이 'None' 글자가 되지 않게
     return df
 
 

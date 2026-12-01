@@ -19,12 +19,14 @@ import pandas as pd
 
 DATA_COLS = ["LotID", "모델명", "모델코드", "측정일시", "측정일", "생산일", "채널",
              "Red_X", "Red_Y", "Green_X", "Green_Y", "Blue_X", "Blue_Y",
-             "White_x", "White_y", "White_LV", "Black_LV", "CR", "WU", "BU", "판정", "EEPROM_59",
+             "White_x", "White_y", "White_LV", "Black_LV", "CR", "WU", "BU", "판정", "EEPROM_값", "EEPROM_번지",
              "LD", "이벤트(수동)", "출처", "원본파일", "Tool", "적재일시"]
 EVENT_COLS = ["이벤트명", "모델", "시작일", "종료일", "메모", "구분"]
 LABEL = "이벤트(수동)"            # 이벤트 이름이 들어가는 열 (열 이름은 v1.5 DB와 호환되게 유지)
 UPLOAD_SOURCE = "과거 파일 업로드"
 DB_NAME = "BU_History_DB.xlsx"
+OLD_EEPROM = "EEPROM_59"          # v1.7.0 이전 열 이름
+APPEND_RETRIES = 5
 MODEL_RE = re.compile(r"V[A-Z]{2}\d{3}[A-Z]{4}\d{2}")
 
 
@@ -48,6 +50,18 @@ def default_db_path() -> Path:
 
 class DBLockedError(RuntimeError):
     pass
+
+
+class DBChangedError(RuntimeError):
+    """읽은 뒤 다른 프로그램(Tool A 등)이 DB를 바꿈 → 덮어쓰지 않음"""
+
+
+def file_stamp(path):
+    """DB 파일 수정 시각 (없으면 None) — 읽은 뒤 바뀌었는지 확인용"""
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return None
 
 
 def normalize_lot_id(value) -> str:
@@ -83,15 +97,27 @@ def _empty_events() -> pd.DataFrame:
     return pd.DataFrame(columns=EVENT_COLS)
 
 
+def _migrate_eeprom(data: pd.DataFrame) -> pd.DataFrame:
+    """v1.7.0 이전 DB의 EEPROM_59 열 → EEPROM_값 · EEPROM_번지(59)"""
+    if OLD_EEPROM not in data:
+        return data
+    old = data[OLD_EEPROM].astype(object).where(~data[OLD_EEPROM].isin(["None", "nan"]), None)
+    new = data["EEPROM_값"] if "EEPROM_값" in data else pd.Series(None, index=data.index, dtype=object)
+    use_old = new.isna() & old.notna()
+    addr = data["EEPROM_번지"] if "EEPROM_번지" in data else pd.Series(None, index=data.index, dtype=object)
+    return data.assign(**{"EEPROM_값": new.where(~use_old, old),
+                          "EEPROM_번지": addr.where(~use_old, 59)}).drop(columns=[OLD_EEPROM])
+
+
 def load(path) -> tuple[pd.DataFrame, pd.DataFrame]:
     p = Path(path)
     if not p.exists():
         return _empty_data(), _empty_events()
     try:
-        sheets = pd.read_excel(p, sheet_name=None, dtype={"LotID": str, "EEPROM_59": str})
+        sheets = pd.read_excel(p, sheet_name=None, dtype={"LotID": str, "EEPROM_값": str, OLD_EEPROM: str})
     except PermissionError as exc:
         raise DBLockedError(f"DB 파일을 열 수 없습니다(다른 프로그램에서 사용 중): {p}") from exc
-    data = sheets.get("data", _empty_data())
+    data = _migrate_eeprom(sheets.get("data", _empty_data()))
     events = sheets.get("events", _empty_events())
     old_events = "구분" not in events.columns
     for c in DATA_COLS:
@@ -218,13 +244,20 @@ def merge_rows(data: pd.DataFrame, rows: pd.DataFrame, label_dups: bool = False)
 
 
 def append_rows(path, rows: pd.DataFrame, label_dups: bool = False) -> dict:
-    """rows를 DB에 추가하고 저장. 반환 {'added', 'skipped', 'relabeled', 'upgraded'}"""
-    data, events = load(path)
-    data, stats = merge_rows(data, rows, label_dups)
-    if stats["added"] or stats["relabeled"] or stats["upgraded"]:
+    """rows를 DB에 추가하고 저장. 반환 {'added', 'skipped', 'relabeled', 'upgraded', 'total'}
+    읽고 저장하는 사이에 다른 프로그램이 DB를 바꿨으면 다시 읽어서 합침"""
+    for _ in range(APPEND_RETRIES):
+        stamp = file_stamp(path)
+        data, events = load(path)
+        data, stats = merge_rows(data, rows, label_dups)
+        stats = {**stats, "total": len(data)}
+        if not (stats["added"] or stats["relabeled"] or stats["upgraded"]):
+            return stats
         events = ensure_events(data, events)
-        save(path, data, events)
-    return stats
+        if file_stamp(path) == stamp:
+            save(path, data, events)
+            return stats
+    raise DBLockedError(f"다른 프로그램이 DB를 계속 저장하고 있어 넣지 못했습니다: {path}")
 
 
 def append(path, rows: pd.DataFrame) -> tuple[int, int]:

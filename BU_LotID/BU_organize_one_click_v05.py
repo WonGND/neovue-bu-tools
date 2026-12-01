@@ -3,7 +3,6 @@ import io
 import json
 import os
 import re
-import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -23,7 +22,7 @@ _HERE = Path(__file__).resolve().parent
 for _p in (_HERE.parent / "common", _HERE / "common"):
     if _p.exists() and str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
-TOOL_VERSION = "v0.8"
+TOOL_VERSION = "v0.8.1"
 
 # 처리 대상 이미지 확장자
 ALLOWED_EXTENSIONS = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp")
@@ -39,6 +38,7 @@ MODEL_NAME_CANDIDATES = (
 )
 LOT_ID_CANDIDATES = ("Panel_ID", "LotID", "Lot_ID", "PanelID", "Panel Id")
 # v0.8: 이 툴이 만드는 결과 폴더 이름 끝 — 측정 CSV·폴더 미리보기에서 훑지 않음 (이미지 수천 장)
+# (_LotID_latest_v1 폴더는 v0.8.1부터 만들지 않음 — 이전 버전이 남긴 폴더를 건너뛰려고 이름만 유지)
 OUTPUT_DIR_SUFFIXES = ("_LotID_latest_v1", "_LotID_latest_v1_cropped_v1")
 CROP_CACHE_NAME = ".crop_cache.json"      # v0.8: 이전 실행의 자르기 결과 기억 (같은 원본·같은 설정이면 다시 안 자름)
 CROP_CACHE_VERSION = 1
@@ -146,7 +146,7 @@ def iter_csv_dict_rows(csv_path: Path):
 def collect_latest_lotid_folders(integrated_root: Path, cancel_check=None) -> tuple[dict[str, Path], list[dict]]:
     lotid_folders = [d for d in integrated_root.iterdir() if d.is_dir()]
     total = len(lotid_folders)
-    print(f"\n[1/7] LotID 폴더 스캔 시작 (대상 폴더: {total}개)")
+    print(f"\n[1/4] LotID 폴더 스캔 시작 (대상 폴더: {total}개)")
 
     latest_by_lotid: dict[str, Path] = {}
     all_rows = []
@@ -171,75 +171,11 @@ def collect_latest_lotid_folders(integrated_root: Path, cancel_check=None) -> tu
 
     return latest_by_lotid, all_rows
 
-def _same_file(src: Path, dst: Path) -> bool:
-    """copy2는 수정 시각을 그대로 옮기므로 크기·수정 시각이 같으면 이전 실행에서 복사한 같은 파일"""
-    try:
-        a, b = src.stat(), dst.stat()
-    except OSError:
-        return False
-    return a.st_size == b.st_size and abs(a.st_mtime - b.st_mtime) < 2.0   # FAT/네트워크 드라이브 2초 단위 대비
-
-
-def _remove(path: Path) -> None:
-    if path.is_dir() and not path.is_symlink():
-        shutil.rmtree(path)
-    else:
-        path.unlink()
-
-
-def sync_tree(src: Path, dst: Path, cancel_check=None) -> tuple[int, int]:
-    """dst를 src와 같게 맞춤 — 바뀐 파일만 복사, src에 없는 것은 지움. (복사 수, 건너뜀 수)"""
-    copied = skipped = 0
-    for dirpath, dirnames, filenames in os.walk(src):
-        ensure_not_cancelled(cancel_check)
-        dirnames.sort()
-        rel = Path(dirpath).relative_to(src)
-        out_dir = dst / rel
-        if out_dir.exists() and not out_dir.is_dir():
-            out_dir.unlink()
-        out_dir.mkdir(parents=True, exist_ok=True)
-        keep = set(dirnames) | set(filenames)
-        for extra in list(out_dir.iterdir()):
-            if extra.name not in keep:
-                _remove(extra)
-        for name in filenames:
-            s, d = Path(dirpath) / name, out_dir / name
-            if d.is_dir():
-                shutil.rmtree(d)
-            if _same_file(s, d):
-                skipped += 1
-            else:
-                shutil.copy2(s, d)
-                copied += 1
-    return copied, skipped
-
-
-def copy_latest_folders(latest_by_lotid: dict[str, Path], dst_root: Path, cancel_check=None) -> None:
-    """v0.8: 결과 폴더를 통째로 지우고 다시 복사하지 않고, 바뀐 파일만 복사 (결과 폴더 내용은 같음)"""
-    dst_root.mkdir(parents=True, exist_ok=True)
-
-    total = len(latest_by_lotid)
-    print(f"\n[2/7] 최신 LotID 폴더 복사 시작 (대상: {total}개)")
-
-    for stale in list(dst_root.iterdir()):          # 이번 대상이 아닌 LotID 폴더(또는 파일)는 정리
-        if stale.name not in latest_by_lotid:
-            _remove(stale)
-
-    n_copy = n_skip = 0
-    for idx, (lot_id, src_path) in enumerate(latest_by_lotid.items(), start=1):
-        ensure_not_cancelled(cancel_check)
-        c, k = sync_tree(src_path, dst_root / lot_id, cancel_check)
-        n_copy += c
-        n_skip += k
-        if idx == 1 or idx % 20 == 0 or idx == total:
-            print_progress("  복사 진행", idx, total, done=(idx == total))
-    print(f"  새로 복사 {n_copy:,}개 · 이미 있어 건너뜀 {n_skip:,}개")
-
 def collect_latest_measurements(data_root: Path, cancel_check=None) -> tuple[dict[str, dict], list[dict]]:
     target = DATA_FILE_PATTERN.lower()
     csv_files = [f for f in walk_files(data_root, skip_output_dirs=True) if f.name.lower() == target]
     total = len(csv_files)
-    print(f"\n[4/7] 측정 CSV 스캔 시작 (대상 파일: {total}개)")
+    print(f"\n[2/4] 측정 CSV 스캔 시작 (대상 파일: {total}개)")
 
     latest_measurements: dict[str, dict] = {}
     all_measurement_rows = []
@@ -331,26 +267,30 @@ def _save_crop_cache(cropped_root: Path, threshold: int, padding: int, files: di
         print(f"  (자르기 기록 저장 실패 — 다음 실행 때 전부 다시 자름: {exc})")
 
 
-def _list_images(merged_root: Path) -> list[Path]:
-    """확장자 순서(png → jpg → …)대로 — v0.7의 확장자별 rglob과 같은 순서"""
+def _list_images(image_root: Path) -> list[Path]:
+    """확장자 순서(png → jpg → …)대로 — v0.7의 확장자별 rglob과 같은 순서. 하위 폴더 안의 이미지만 (바로 아래 파일은 제외)"""
     order = {ext: i for i, ext in enumerate(ALLOWED_EXTENSIONS)}
-    files = [f for f in walk_files(merged_root) if f.suffix.lower() in order]
+    files = [f for f in walk_files(image_root) if f.suffix.lower() in order and f.parent != image_root]
     return sorted(files, key=lambda f: order[f.suffix.lower()])
 
 
-def crop_images(merged_root: Path, cropped_root: Path, threshold: int, padding: int, cancel_check=None,
+def crop_images(image_root: Path, cropped_root: Path, threshold: int, padding: int, cancel_check=None,
                 thumb_width_px: int | None = THUMB_WIDTH_PX) -> list[dict]:
     """v0.8: 결과 폴더를 지우지 않고, 원본(크기·수정 시각)과 설정이 같은 이미지는 이전 결과를 그대로 씀.
-    엑셀용 축소 이미지도 여기서(여러 스레드로) 미리 만듦."""
+    엑셀용 축소 이미지도 여기서(여러 스레드로) 미리 만듦.
+    v0.8.1: 복사본을 만들지 않고 원본 폴더에서 바로 읽음 (원본은 읽기만 함)"""
+    a, b = image_root.resolve(), cropped_root.resolve()
+    if a == b or a in b.parents or b in a.parents:
+        raise ValueError(f"결과 폴더가 원본 이미지 폴더와 겹칩니다: {cropped_root}")
     cropped_root.mkdir(parents=True, exist_ok=True)
     cache = _load_crop_cache(cropped_root, threshold, padding)
 
-    image_files = _list_images(merged_root)
+    image_files = _list_images(image_root)
     total = len(image_files)
-    print(f"\n[5/7] 이미지 크롭 시작 (대상: {total}개, 멀티스레드 활성화)")
+    print(f"\n[3/4] 이미지 크롭 시작 (대상: {total}개, 멀티스레드 활성화)")
 
     # 이번 대상이 아닌 이전 결과 이미지는 정리 (crop_report.xlsx·기록 파일은 둠)
-    wanted = {str(f.relative_to(merged_root)) for f in image_files}
+    wanted = {str(f.relative_to(image_root)) for f in image_files}
     for f in list(walk_files(cropped_root)):
         if f.suffix.lower() in ALLOWED_EXTENSIONS and str(f.relative_to(cropped_root)) not in wanted:
             f.unlink()
@@ -368,7 +308,7 @@ def crop_images(merged_root: Path, cropped_root: Path, threshold: int, padding: 
         nonlocal processed_count, reused
         if cancel_check and cancel_check(): return
 
-        rel = str(src.relative_to(merged_root))
+        rel = str(src.relative_to(image_root))
         dst = cropped_root / rel
         lot_id, kind = parse_lot_kind(src.stem)
         rec = None
@@ -543,11 +483,9 @@ def run_pipeline(integrated_root: Path, data_root: Path, threshold: int, padding
     latest_folders, _ = collect_latest_lotid_folders(integrated_root, cancel_check)
     if not latest_folders: return {}
 
-    merged_root = integrated_root.parent / f"{integrated_root.name}_LotID_latest_v1"
-    copy_latest_folders(latest_folders, merged_root, cancel_check)
     
     latest_m, _ = collect_latest_measurements(data_root, cancel_check)
-    crop_records = crop_images(merged_root, cropped_root, threshold, padding, cancel_check)
+    crop_records = crop_images(integrated_root, cropped_root, threshold, padding, cancel_check)
     
     extra = capability_sheet_writer(latest_m, crop_records) if make_capability else None
     write_excel(crop_records, excel_path, latest_m, cancel_check=cancel_check, extra=extra)

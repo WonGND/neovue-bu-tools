@@ -24,9 +24,9 @@ if str(_COMMON) not in sys.path:
 import ui_style as ui  # noqa: E402  (v0.7: 창 크기 맞춤 · 쉬운 오류 · 사용법)
 
 # v0.7: 진행 로그 'xx 진행: 63/100 (63.0%)' → 단계별 비율로 진행 막대 채우기
-PROGRESS_RE = __import__("re").compile(r"(스캔|복사|CSV 스캔|크롭) 진행: (\d+)/(\d+)")
-PROGRESS_STAGES = {"스캔": (0, 15, "이미지 폴더 확인"), "복사": (15, 35, "최신 폴더 복사"),
-                   "CSV 스캔": (35, 50, "측정 CSV 읽기"), "크롭": (50, 92, "이미지 자르기")}
+PROGRESS_RE = __import__("re").compile(r"(스캔|CSV 스캔|크롭) 진행: (\d+)/(\d+)")
+PROGRESS_STAGES = {"스캔": (0, 10, "이미지 폴더 확인"),
+                   "CSV 스캔": (10, 30, "측정 CSV 읽기"), "크롭": (30, 92, "이미지 자르기")}
 HELP = [
     ("이 툴이 하는 일", ["Lot ID 폴더별 BU/WU 이미지를 최신 것만 골라 배경을 잘라내고,",
                      "측정 CSV의 BU/WU 값·판정과 함께 엑셀(crop_report.xlsx)로 정리합니다. 공정능력(Cp/Cpk) 시트도 같이 만듭니다."]),
@@ -51,7 +51,7 @@ def get_pipeline():
     from BU_organize_one_click_v05 import PipelineCancelled, run_pipeline
     return PipelineCancelled, run_pipeline
 
-APP_TITLE = "NEOVUE_BU_DATA_정리_v0.8"
+APP_TITLE = "NEOVUE_BU_DATA_정리_v0.8.1"
 AUTHOR_NAME = "(made by Kwakwonyong)"
 APP_NAME = f"{APP_TITLE} {AUTHOR_NAME}"
 ICON_FILENAME = "neovue_bu_data.ico"
