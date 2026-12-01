@@ -11,9 +11,10 @@ import capability_sheet
 import eeprom
 import history_db
 import oneclick_inputs as inputs
+import oneclick_models as models
 from capability import is_constant, summary_line
 
-VERSION = "v1.7.5"
+VERSION = "v1.7.6"
 
 # [설정] 시간 포맷 및 기본 양식 경로
 TIME_FMT = "%Y.%m.%d %H:%M:%S"
@@ -176,7 +177,8 @@ def _db_rows(df, cut_model, ld, ca_path, lmk_path):
 
 
 def process(opts: dict, log=print, progress=None) -> dict:
-    """opts: ca_path, lmk_path, template_path, save_dir, make_individual, make_cpk, ld, append_db, db_path, eeprom_table
+    """opts: ca_path, lmk_path, template_path, save_dir, make_individual, make_cpk, ld, append_db, db_path, eeprom_table,
+    db_model(있으면 이 모델과 다른 LotID는 누적 DB에 넣지 않음)
     progress(퍼센트, 단계 글자) — 화면 진행 표시용 (v1.6)"""
     def step(pct, text):
         if progress:
@@ -290,6 +292,16 @@ def process(opts: dict, log=print, progress=None) -> dict:
         step(92, "누적 DB 적재")
         try:
             rows = _db_rows(base_df, cut_model, ld, ca_path, lmk_path)
+            dropped = {}
+            if opts.get("db_model"):
+                rows, dropped = models.keep_same(rows, opts["db_model"])
+            if dropped:
+                log(f"⚠ 다른 모델은 누적 DB에서 제외: {models.summary(dropped)}")
+            if dropped and rows.empty:
+                result["db"] = (0, 0)
+                log("누적 DB 적재: 넣을 행이 없습니다.")
+                step(100, "완료")
+                return result
             st = history_db.append_rows(opts["db_path"], rows)
             added, skipped = st["added"], st["skipped"]
             result["db"] = (added, skipped)

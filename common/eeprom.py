@@ -93,7 +93,7 @@ def save_table(path, table: dict) -> None:
 
 
 # ------------------------------------------------------------------ 고른 파일의 모델 · 번지
-def _read_header(path, **kw) -> pd.DataFrame:
+def read_text(path, **kw) -> pd.DataFrame:
     if Path(path).suffix.lower() != ".csv":
         return pd.read_excel(path, dtype=str, **kw)
     try:
@@ -108,8 +108,8 @@ def file_info(path) -> dict:
     if not path or not Path(path).exists():
         return empty
     try:
-        cols = [str(c) for c in _read_header(path, nrows=0).columns]
-        ids = _read_header(path, usecols=["Panel_ID"])["Panel_ID"] if "Panel_ID" in cols else pd.Series(dtype=str)
+        cols = [str(c) for c in read_text(path, nrows=0).columns]
+        ids = read_text(path, usecols=["Panel_ID"])["Panel_ID"] if "Panel_ID" in cols else pd.Series(dtype=str)
     except Exception:
         return empty
     cleaned = ids.dropna().astype(str).str.replace(r"[\s_-]+", "", regex=True).str.upper()

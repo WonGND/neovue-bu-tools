@@ -4,7 +4,7 @@ NEOVUE BU 설비 데이터 정리·분석 도구 모음. NEOVUE 표시는 창 �
 
 ## 포함 도구
 
-### OneClick (`OneClick/`) — Tool A v1.7.5 (`NEOVUE_OneClick_정리`)
+### OneClick (`OneClick/`) — Tool A v1.7.6 (`NEOVUE_OneClick_정리`)
 BU 설비 광학 데이터(CA410, LMK6)를 양식 Excel에 자동 정리하는 Tkinter GUI 도구.
 v1.5부터 BU/WU 공정능력(Cp/Cpk) 시트, LD 모델 자동 체크, 누적 DB 적재를 지원.
 v1.5.1부터 누적 DB 기본 위치가 `문서\BU_Tools\BU_History_DB.xlsx` (트렌드 리포트와 같은 파일).
@@ -16,12 +16,14 @@ v1.7.2: EEPROM 번지표를 툴 안에서 편집.
 v1.7.3: BU Image도 함께 정리 (한 번 실행으로 Daily data와 BU_Image 엑셀).
 v1.7.4: 함께 만든 BU_Image 엑셀도 가운데 정렬 (Tool B v0.9.2와 같은 서식).
 v1.7.5: BU_Image 엑셀의 LotID 열 너비 자동.
+v1.7.6: 양식과 다른 모델이 있으면 경고하고 누적 DB에서 제외할지 물어봄.
 
 - `One_click_정리.py` - 화면
 - `oneclick_process.py` - 데이터 처리 · `oneclick_images.py` - BU Image 함께 정리 (Tool B 로직 사용)
 - `oneclick_inputs.py` - 짝 파일 찾기 · EEPROM Hex · 날짜 폴더 찾기 · 연속 정리 (화면 없음)
+- `oneclick_models.py` - 다른 모델 찾기 · DB에서 제외
 - `eeprom_dialog.py` - EEPROM 번지표 편집 창 · `oneclick_help.py` - 사용법 내용
-- `NEOVUE_OneClick_정리_v1.7.5.spec` - PyInstaller spec (이전 버전 spec은 git 기록에)
+- `NEOVUE_OneClick_정리_v1.7.6.spec` - PyInstaller spec (이전 버전 spec은 git 기록에)
 - `양식_Daily data_BU설비_광학데이터_날짜.xlsx` - 기본 양식 파일
 
 ### BU_LotID (`BU_LotID/`) — Tool B v0.9.3 (`NEOVUE_BU_DATA_정리`)
@@ -64,7 +66,7 @@ v0.8.1: Tool A가 넣은 행을 되돌리기·저장이 덮어쓰지 않음 · T
 - `make_fake_daily.py` - 실측 파일이 없을 때 같은 형식의 가상 Daily data 생성 (`make_test_datalogs.py` 입력용).
   가상 데이터로는 `test_common.py` 앞쪽의 실측 값 비교 4건(Cp/Cpk 기대값·NG 수·비정규 경고)만 맞지 않고 나머지는 모두 확인 가능
 - `test_common.py` - 공정능력 값(양식 19행 수식 포함)·LD 감지·누적 DB(중복 방지·날짜 묶기·공용 위치) 검증
-- `test_oneclick_v17.py`, `test_eeprom_model.py`, `test_eeprom_dialog.py`, `test_bu_image_v090.py`, `test_ideas.py`, `test_center.py`, `test_trend_sync.py` - Tool A · Tool B · 트렌드 동기화 시험 (인자 없이 실행)
+- `test_oneclick_v17.py`, `test_eeprom_model.py`, `test_eeprom_dialog.py`, `test_bu_image_v090.py`, `test_ideas.py`, `test_center.py`, `test_other_model.py`, `test_trend_sync.py` - Tool A · Tool B · 트렌드 동기화 시험 (인자 없이 실행)
 - `run_tool_a.py`, `run_tool_b.py`, `run_tool_c.py` - 화면 없이 Tool A·Tool B·트렌드 리포트를 끝까지 실행
 
 ## 빌드
@@ -79,7 +81,7 @@ python -m pip install pandas openpyxl numpy pillow matplotlib tkinterdnd2 pyinst
 `python -m PyInstaller`로 실행하면 패키지를 설치한 그 파이썬으로 빌드됩니다.
 
 ```powershell
-cd OneClick;  python -m PyInstaller --noconfirm NEOVUE_OneClick_정리_v1.7.5.spec
+cd OneClick;  python -m PyInstaller --noconfirm NEOVUE_OneClick_정리_v1.7.6.spec
 cd ..\Trend;  python -m PyInstaller --noconfirm NEOVUE_BU_TREND_리포트_v0.8.2.spec
 cd ..\BU_LotID; python -m PyInstaller --noconfirm NEOVUE_BU_DATA_정리_v0.9.3.spec
 ```
