@@ -1,10 +1,11 @@
-import io
+"""NEOVUE BU DATA 정리 (Tool B) 화면 — v0.9.0: OneClick(Tool A)과 같은 화면 · 로그 · 저장 방식"""
+from __future__ import annotations
+
 import json
 import os
 import queue
 import sys
 import threading
-from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime
 from pathlib import Path
 
@@ -14,959 +15,399 @@ if getattr(sys, "frozen", False):
         sys.path.insert(0, str(bundled_base))
 
 import tkinter as tk
-import tkinter.font as tkfont
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, scrolledtext, ttk
 
-_COMMON = (Path(getattr(sys, "_MEIPASS", "")) if getattr(sys, "frozen", False)
-           else Path(__file__).resolve().parents[1] / "common")
-if str(_COMMON) not in sys.path:
-    sys.path.insert(0, str(_COMMON))
-import ui_style as ui  # noqa: E402  (v0.7: 창 크기 맞춤 · 쉬운 오류 · 사용법)
+_HERE = Path(__file__).resolve().parent
+for _p in (_HERE.parent / "common", _HERE / "common", _HERE):
+    if _p.exists() and str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+import batch  # noqa: E402
+import bu_image_inputs as inputs  # noqa: E402
+import ui_style as ui  # noqa: E402
 
-# v0.7: 진행 로그 'xx 진행: 63/100 (63.0%)' → 단계별 비율로 진행 막대 채우기
-PROGRESS_RE = __import__("re").compile(r"(스캔|CSV 스캔|크롭) 진행: (\d+)/(\d+)")
-PROGRESS_STAGES = {"스캔": (0, 10, "이미지 폴더 확인"),
-                   "CSV 스캔": (10, 30, "측정 CSV 읽기"), "크롭": (30, 92, "이미지 자르기")}
+VERSION = "v0.9.1"
+APP_TITLE = f"NEOVUE_BU_DATA_정리_{VERSION}"
+SETTINGS_FILENAME = "neovue_bu_data_settings.json"
+LOG_FILENAME = "NEOVUE_BU_DATA_정리_log.txt"
+BATCH_TEXT = "여러 날짜 연속 정리 (폴더에서 날짜 선택)"
+STOP_TEXT = "정리 중지"
+POLL_MS = 80
+MAX_PADDING = 500
+DEFAULTS = {"image_root": "", "data_root": "", "save_dir": "", "auto": ["data"],
+            "default_threshold": 12, "default_padding": 20, "make_capability": True}
+T = ui.T
 HELP = [
-    ("이 툴이 하는 일", ["Lot ID 폴더별 BU/WU 이미지를 최신 것만 골라 배경을 잘라내고,",
-                     "측정 CSV의 BU/WU 값·판정과 함께 엑셀(crop_report.xlsx)로 정리합니다. 공정능력(Cp/Cpk) 시트도 같이 만듭니다."]),
-    ("순서", ["① 이미지 통합 폴더(Lot ID 폴더들이 있는 곳)와 측정 데이터 상위 폴더(LMK6 CSV가 있는 곳)를 고름",
-            "   → 고르면 바로 아래에 'Lot ID 폴더 n개 · 측정 CSV n개'가 표시되니 숫자가 맞는지 확인",
-            "② 파란 '실행' → 진행 막대와 단계(이미지 자르기 63/100 등) 표시",
-            "③ 끝나면 '엑셀 열기' 또는 '결과 폴더'"]),
+    ("이 툴이 하는 일", ["Lot ID 폴더별 BU/WU 이미지의 배경을 잘라내고, 측정 CSV의 BU/WU 값·판정과 함께 엑셀로 정리합니다.",
+                     "공정능력(Cp/Cpk) 시트도 같이 만듭니다. 원본 이미지는 읽기만 합니다."]),
+    ("순서", ["① 'BU Image 폴더' 찾기 → 같은 날짜의 측정 데이터와 저장 폴더가 자동으로 채워짐 (날짜 폴더를 골라도 됨)",
+            "② 파란 'BU Image 정리 시작' → 버튼이 채워지며 진행률 표시 → '결과 파일 열기'",
+            "다른 날짜를 고르면 측정 데이터·저장 폴더도 그 날짜로 바뀜 (처리 로그에 표시)"]),
+    ("여러 날짜", ["'여러 날짜 연속 정리' → 월 폴더 선택 → 날짜 체크 → 시작. 결과는 각 날짜 폴더에 저장",
+               "한 날짜가 끝날 때마다 로그·알림음으로 알리고, 실패한 날짜는 건너뛰어 마지막에 모아서 보여 줌"]),
+    ("결과", ["엑셀: 저장 폴더의 'BU_Image 정리_날짜_시간.xlsx' (실행할 때마다 새 파일)",
+            "시트: NG(규격 미달만 이미지와 함께) · 결과 · 공정능력 · 누락(측정값·이미지 짝이 안 맞는 LotID)",
+            "잘린 이미지: BU Image 옆 'BU_Image 정리_이미지' 폴더 (다음 실행 때 바뀐 것만 다시 자름)"]),
     ("숫자 칸", ["배경 제거 기준(기본 12): 이보다 어두운 픽셀을 배경(검정)으로 봄. 크게 하면 어두운 테두리까지 잘림",
-              "여백(기본 20px): 잘라낸 제품 둘레에 남기는 여백",
-              "대부분은 기본값 그대로 쓰면 됩니다. 기본값은 '설정'에서 바꿀 수 있음"]),
-    ("자주 나는 문제", ["'파일이 열려 있어 저장할 수 없습니다' → crop_report.xlsx를 엑셀에서 닫고 다시 실행",
-                   "Lot ID 폴더가 0개로 나오면 한 단계 위·아래 폴더를 골랐는지 확인",
+              "여백(기본 20px): 잘라낸 제품 둘레에 남기는 여백"]),
+    ("자주 나는 문제", ["Lot ID 폴더가 0개로 나오면 한 단계 위·아래 폴더를 골랐는지 확인",
                    "WU -100(측정 이상값)은 Cp/Cpk에서 자동 제외되고 시트 4행에 표시"]),
 ]
 
 
-SCAN_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp")
-OUTPUT_DIR_SUFFIXES = ("_LotID_latest_v1", "_LotID_latest_v1_cropped_v1")   # 이 툴의 결과 폴더
-
-
 def get_pipeline():
+    """무거운 모듈(numpy · openpyxl)은 실행할 때만 불러옴 (시작 속도)"""
     from BU_organize_one_click_v05 import PipelineCancelled, run_pipeline
     return PipelineCancelled, run_pipeline
 
-APP_TITLE = "NEOVUE_BU_DATA_정리_v0.8.1"
-AUTHOR_NAME = "(made by Kwakwonyong)"
-APP_NAME = f"{APP_TITLE} {AUTHOR_NAME}"
-ICON_FILENAME = "neovue_bu_data.ico"
-SETTINGS_FILENAME = "neovue_bu_data_settings.json"
-LEGACY_SETTINGS = ("tovis_bu_data_settings_v05.json",)   # v0.6 이전 설정 파일 (있으면 한 번 읽음)
-LOG_FILENAME = "NEOVUE_BU_DATA_정리_log.txt"
 
-THEMES = {
-    "light": {
-        "app_bg": "#f3f4f6",
-        "header_bg": "#f8fafc",
-        "card_bg": "#e9eef5",
-        "panel_bg": "#ffffff",
-        "text": "#111827",
-        "subtext": "#6b7280",
-        "accent": "#2563eb",
-        "accent_soft": "#dbeafe",
-        "muted_btn": "#e5edf8",
-        "log_bg": "#0b1220",
-        "log_fg": "#dbeafe",
-        "nav_bg": "#f8fafc",
-        "border": "#d7deea",
-        "danger": "#d97706",
-    },
-    "dark": {
-        "app_bg": "#0f172a",
-        "header_bg": "#111827",
-        "card_bg": "#172133",
-        "panel_bg": "#0b1220",
-        "text": "#f3f4f6",
-        "subtext": "#94a3b8",
-        "accent": "#60a5fa",
-        "accent_soft": "#1d4ed8",
-        "muted_btn": "#243247",
-        "log_bg": "#020617",
-        "log_fg": "#cbd5e1",
-        "nav_bg": "#111827",
-        "border": "#334155",
-        "danger": "#f59e0b",
-    },
-}
+def app_base_dir() -> Path:
+    return Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else _HERE
 
 
-def get_app_base_dir() -> Path:
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent
-    return Path(__file__).resolve().parent
-
-
-ICON_PATH = Path(__file__).with_name(ICON_FILENAME)
-# v0.6.1: 설정은 exe 옆에 저장 (이전에는 exe 임시 폴더에 저장돼 다시 열면 사라짐)
-SETTINGS_PATH = get_app_base_dir() / SETTINGS_FILENAME
-LOG_PATH = get_app_base_dir() / LOG_FILENAME
-
-
-class QueueWriter(io.TextIOBase):
-    def __init__(self, log_queue: queue.Queue, log_path: Path):
-        self.log_queue = log_queue
-        self.log_path = log_path
-        self._buffer = ""
-
-    def _write_line(self, text: str) -> None:
-        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        line = f"[{timestamp}] {text}\n"
-        self.log_queue.put(line)
-        with self.log_path.open("a", encoding="utf-8") as f:
-            f.write(line)
-
-    def write(self, s: str) -> int:
-        if not s:
-            return 0
-        self._buffer += s
-        while "\n" in self._buffer:
-            line, self._buffer = self._buffer.split("\n", 1)
-            if line.strip():
-                self._write_line(line)
-        return len(s)
-
-    def flush(self) -> None:
-        if self._buffer.strip():
-            self._write_line(self._buffer.rstrip())
-        self._buffer = ""
-
-
-class BUOrganizeApp:
-    def __init__(self, root: tk.Tk):
+class BUImageApp:
+    def __init__(self, root):
         self.root = root
-        self.root.title(APP_NAME)
-        ui.fit_window(self.root, 1120, 860, 760, 560)        # v0.7: 노트북 화면에 맞춤
-        self._apply_icon()
-        self.font_family = self._resolve_font_family()
-
-        self.log_queue: queue.Queue[str] = queue.Queue()
-        self.worker: threading.Thread | None = None
-        self.cancel_requested = threading.Event()
-        self.latest_result: dict | None = None
-        self.preview_limit = 120
-
+        root.title(f"{APP_TITLE} {ui.AUTHOR}")
+        ui.fit_window(root, 900, 900, 720, 560)
+        ui.apply_icon(root)
+        self.style, self.font = ui.setup_style(root)
+        ui.release_caret(root)
+        self.last_saved_file = None
+        self.running, self._cancel = False, threading.Event()
+        self._events: queue.Queue = queue.Queue()      # 작업 스레드 → 화면 (Tk는 화면 스레드에서만)
+        self.settings_path = app_base_dir() / SETTINGS_FILENAME
+        self.log_path = app_base_dir() / LOG_FILENAME
         self.settings = self._load_settings()
-        self.theme_name_var = tk.StringVar(value=self.settings.get("theme", "light"))
-        self.auto_open_var = tk.StringVar(value=self.settings.get("auto_open", "none"))
-        self.remember_paths_var = tk.BooleanVar(value=bool(self.settings.get("remember_paths", True)))
-        self.default_threshold_var = tk.StringVar(value=str(self.settings.get("default_threshold", 12)))
-        self.default_padding_var = tk.StringVar(value=str(self.settings.get("default_padding", 20)))
-        self.make_cap_var = tk.BooleanVar(value=bool(self.settings.get("make_capability", True)))
+        self._auto = frozenset(self.settings["auto"])
+        self.status = tk.StringVar(value="대기 중")
+        self.setup_ui()
+        self.log("프로그램이 시작되었습니다.")
+        self._show_note(inputs.mismatch_note(self._state()), log=True)
+        self._poll()
 
-        self.image_root_var = tk.StringVar(value=self.settings.get("image_root", ""))
-        self.data_root_var = tk.StringVar(value=self.settings.get("data_root", ""))
-        self.threshold_var = tk.StringVar(value=str(self.settings.get("default_threshold", 12)))
-        self.padding_var = tk.StringVar(value=str(self.settings.get("default_padding", 20)))
-        self.status_var = tk.StringVar(value="대기 중")
-        self.main_result_var = tk.StringVar(value="아직 생성되지 않음")
-        self.log_path_var = tk.StringVar(value=str(LOG_PATH))
-        self.session_note_var = tk.StringVar(value="실행 대기")
-        self.current_view = "main"
-        self.preview_text = None
-        self.log_text = None
-        self.nav_buttons: dict[str, ttk.Button] = {}
-        self.view_frames: dict[str, ttk.Frame] = {}
-        self.scroll_canvases: dict[str, tk.Canvas] = {}
-        self.scan_vars: dict[str, tk.StringVar] = {}
-        self.status_badge = None
-        self.status_note_label = None
-        self.status_value_label = None
-        self._drag_target = None
-        self._drag_start_y = 0
-        self._drag_start_height = 0
-
-        self._build_ui()
-        self._apply_global_fonts()
-        self._apply_theme()
-        self.root.after(300, self._scan_all)
-        self.root.bind_all("<MouseWheel>", self._on_mousewheel)
-        self._poll_log_queue()
-
-    def _resolve_font_family(self) -> str:
-        available = set(tkfont.families(self.root))
-        if "Malgun Gothic" in available:
-            return "Malgun Gothic"
-        return "TkDefaultFont"
-
-    def _font(self, size: int, weight: str = "normal") -> tuple[str, int, str]:
-        return (self.font_family, size, weight)
-
-    def _apply_global_fonts(self) -> None:
-        defaults = {
-            "TkDefaultFont": self._font(10),
-            "TkTextFont": self._font(10),
-            "TkMenuFont": self._font(10),
-            "TkHeadingFont": self._font(10, "bold"),
-            "TkCaptionFont": self._font(10),
-            "TkIconFont": self._font(10),
-            "TkTooltipFont": self._font(10),
-        }
-        for name, spec in defaults.items():
-            try:
-                tkfont.nametofont(name).configure(family=spec[0], size=spec[1], weight=spec[2])
-            except tk.TclError:
-                pass
-
-    def _default_settings(self) -> dict:
-        return {
-            "theme": "light",
-            "auto_open": "none",
-            "remember_paths": True,
-            "default_threshold": 12,
-            "default_padding": 20,
-            "make_capability": True,
-            "image_root": "",
-            "data_root": "",
-        }
-
+    # ---- 설정
     def _load_settings(self) -> dict:
-        settings = self._default_settings()
-        candidates = [SETTINGS_PATH] + [get_app_base_dir() / n for n in LEGACY_SETTINGS] \
-            + [Path(__file__).with_name(n) for n in LEGACY_SETTINGS]
-        for path in candidates:
-            if path.exists():
-                try:
-                    settings.update(json.loads(path.read_text(encoding="utf-8")))
-                    break
-                except (OSError, json.JSONDecodeError):
-                    pass
-        return settings
-
-    def _save_settings(self) -> None:
-        self.settings.update(
-            {
-                "theme": self.theme_name_var.get(),
-                "auto_open": self.auto_open_var.get(),
-                "remember_paths": self.remember_paths_var.get(),
-                "default_threshold": self._safe_int(self.default_threshold_var.get(), 12),
-                "default_padding": self._safe_int(self.default_padding_var.get(), 20),
-                "make_capability": bool(self.make_cap_var.get()),
-            }
-        )
-        if self.remember_paths_var.get():
-            self.settings["image_root"] = self.image_root_var.get().strip()
-            self.settings["data_root"] = self.data_root_var.get().strip()
-        else:
-            self.settings["image_root"] = ""
-            self.settings["data_root"] = ""
         try:
-            SETTINGS_PATH.write_text(json.dumps(self.settings, ensure_ascii=False, indent=2), encoding="utf-8")
+            loaded = json.loads(self.settings_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            loaded = {}
+        return {k: loaded.get(k, v) for k, v in DEFAULTS.items()} if isinstance(loaded, dict) else dict(DEFAULTS)
+
+    def _save_settings(self, numbers: tuple[int, int] | None = None):
+        s = self._state()
+        self.settings = {**self.settings, "image_root": s["image"], "data_root": s["data"], "save_dir": s["save_dir"],
+                         "auto": sorted(self._auto), "make_capability": bool(self.var_cpk.get())}
+        if numbers:
+            self.settings = {**self.settings, "default_threshold": numbers[0], "default_padding": numbers[1]}
+        try:
+            self.settings_path.write_text(json.dumps(self.settings, ensure_ascii=False, indent=2), encoding="utf-8")
         except OSError:
             pass
 
-    def _safe_int(self, raw: str, default: int) -> int:
+    # ---- 화면 (OneClick과 같은 배치)
+    def _path_row(self, parent, row, label, command):
+        ttk.Label(parent, text=label, style="Cap.TLabel").grid(row=row, column=0, sticky="w", pady=4)
+        ent = ttk.Entry(parent)
+        ent.grid(row=row, column=1, sticky="ew", padx=(10, 6), pady=4)
+        ttk.Button(parent, text="찾기", command=command, width=7).grid(row=row, column=2, pady=4)
+        ui.show_tail(ent)
+        return ent
+
+    def _number_row(self, parent, row, label, note, var):
+        ttk.Label(parent, text=label, style="Cap.TLabel").grid(row=row, column=0, sticky="w", pady=3)
+        ttk.Entry(parent, textvariable=var, width=7, justify="center").grid(row=row, column=1, sticky="w", padx=(10, 8), pady=3)
+        ttk.Label(parent, text=note, style="Note.TLabel").grid(row=row, column=2, sticky="w")
+
+    def setup_ui(self):
+        hdr = ui.header(self.root, APP_TITLE, self.font)
+        ui.help_button(hdr, lambda: ui.show_help(self.root, APP_TITLE, HELP, app_base_dir()))
+        ttk.Label(hdr, textvariable=self.status, style="HeadStatus.TLabel").pack(side="right", padx=(0, 6))
+        scroll = ui.ScrollFrame(self.root)
+        scroll.pack(fill="both", expand=True)
+        body = ttk.Frame(scroll.body, padding=(14, 8))
+        body.pack(fill="both", expand=True)
+        self._build_inputs(body)
+        self._build_options(body)
+        self.btn_run = ui.ProgressButton(body, self.start_process, self.font, idle="▶  BU Image 정리 시작",
+                                         running="정리 중", done="✓  정리 완료", bg=T["app"])
+        self.btn_run.pack(fill="x", pady=(0, 6))
+        self.btn_batch = ttk.Button(body, text=BATCH_TEXT, command=self.start_batch)
+        self.btn_batch.pack(fill="x", pady=(0, 10))
+        self._build_log(body)
+
+    def _build_inputs(self, body):
+        c1, _ = ui.card(body, "① 입력 폴더", "BU Image를 고르면 같은 날짜의 측정 데이터를 자동으로 찾아 채움")
+        g = ttk.Frame(c1, style="Card.TFrame")
+        g.pack(fill="x", pady=(8, 0))
+        self.ent_image = self._path_row(g, 0, "BU Image 폴더", self.browse_image)
+        self.ent_data = self._path_row(g, 1, "측정 데이터 (LMK6)", self.browse_data)
+        self.ent_save = self._path_row(g, 2, "저장 폴더", self.browse_save)
+        for ent, key in ((self.ent_image, "image_root"), (self.ent_data, "data_root"), (self.ent_save, "save_dir")):
+            ent.insert(0, self.settings[key])
+        g.columnconfigure(1, weight=1)
+        self.lbl_note = tk.Label(c1, text="", fg=T["warn_fg"], bg=T["warn"], anchor="w", justify="left", padx=8, pady=3,
+                                 wraplength=800, font=(self.font, 9, "bold"))
+
+    def _build_options(self, body):
+        c2, _ = ui.card(body, "② 분석 옵션")
+        opt = ttk.Frame(c2, style="Card.TFrame")
+        opt.pack(fill="x", pady=(8, 0))
+        self.var_cpk = tk.BooleanVar(value=bool(self.settings["make_capability"]))
+        ttk.Checkbutton(opt, text="공정능력(Cp/Cpk) 시트 생성  —  측정 CSV 전체 기준 + 이미지 정리본 표시",
+                        variable=self.var_cpk).grid(row=0, column=0, columnspan=3, sticky="w", pady=2)
+        self.var_threshold = tk.StringVar(value=str(self.settings["default_threshold"]))
+        self.var_padding = tk.StringVar(value=str(self.settings["default_padding"]))
+        self._number_row(opt, 1, "배경 제거 기준", "밝기 0~255 · 기본 12 · 이보다 어두우면 배경으로 보고 잘라냄", self.var_threshold)
+        self._number_row(opt, 2, "자른 뒤 여백", "px · 기본 20 · 제품 둘레에 남길 여백", self.var_padding)
+        opt.columnconfigure(2, weight=1)
+
+    def _build_log(self, body):
+        c3, t3 = ui.card(body, "③ 결과 · 처리 로그", fill="both", expand=True)
+        self.btn_open_d = ttk.Button(t3, text="폴더 열기", state="disabled", command=self.open_last_folder)
+        self.btn_open_d.pack(side="right", padx=(6, 0))
+        self.btn_open_f = ttk.Button(t3, text="결과 파일 열기", state="disabled", command=self.open_last_file)
+        self.btn_open_f.pack(side="right")
+        self.result_var = tk.StringVar(value="결과 파일: 아직 생성되지 않음")
+        ttk.Label(c3, textvariable=self.result_var, style="File.TLabel").pack(anchor="w", pady=(8, 6))
+        wrap = ttk.Frame(c3, style="Panel.TFrame", padding=1)
+        wrap.pack(fill="both", expand=True)
+        self.txt_log = scrolledtext.ScrolledText(wrap, height=8, state="disabled", font=("Consolas", 10),
+                                                 bg=T["log_bg"], fg=T["log_fg"], insertbackground=T["log_fg"],
+                                                 relief="flat", borderwidth=8)
+        self.txt_log.pack(fill="both", expand=True)
+
+    # ---- 로그 · 작업 스레드에서 온 일 처리
+    def log(self, msg):
+        """어느 스레드에서 불러도 됨 (작업 스레드면 화면 스레드로 넘김)"""
+        if threading.current_thread() is threading.main_thread():
+            self._append_log(msg)
+        else:
+            self._post(self._append_log, msg)
+
+    def _append_log(self, msg):
+        now = datetime.now()
+        self.txt_log.config(state="normal")
+        self.txt_log.insert(tk.END, f"[{now:%H:%M:%S}] {msg}\n")
+        self.txt_log.see(tk.END)
+        self.txt_log.config(state="disabled")
         try:
-            return int(str(raw).strip())
-        except (TypeError, ValueError):
-            return default
-
-    def _apply_icon(self) -> None:
-        if ICON_PATH.exists():
-            try:
-                self.root.iconbitmap(str(ICON_PATH))
-            except tk.TclError:
-                pass
-
-    def _build_ui(self) -> None:
-        self.style = ttk.Style()
-        self.style.theme_use("clam")
-
-        self.root.columnconfigure(0, weight=1)
-        self.root.rowconfigure(1, weight=1)
-
-        self.header = ttk.Frame(self.root, padding=(18, 12))
-        self.header.grid(row=0, column=0, sticky="ew")
-        self.header.columnconfigure(1, weight=1)
-
-        self.header_icon = tk.Label(self.header, text="▣", font=self._font(16, "bold"))
-        self.header_icon.grid(row=0, column=0, sticky="w")
-        
-        # 제목과 작성자 정보를 담을 컨테이너
-        self.title_container = ttk.Frame(self.header, style="Header.TFrame")
-        self.title_container.grid(row=0, column=1, sticky="w", padx=(10, 0))
-        
-        self.header_title = ttk.Label(self.title_container, text=APP_TITLE, font=self._font(20, "bold"), style="Header.TLabel")
-        self.header_title.pack(side="left", anchor="w")
-        
-        self.header_author = ttk.Label(self.title_container, text=AUTHOR_NAME, font=self._font(10, "bold"), style="HeaderAuthor.TLabel")
-        self.header_author.pack(side="left", anchor="sw", padx=(5, 0), pady=(0, 3))
-
-        self.header_status = ttk.Label(self.header, textvariable=self.status_var, font=self._font(11, "bold"))
-        self.header_status.grid(row=0, column=2, sticky="e", padx=(0, 8))
-        self.settings_button = ttk.Button(self.header, text="설정", command=lambda: self._show_view("settings"))
-        self.settings_button.grid(row=0, column=3, sticky="e")
-        ttk.Button(self.header, text="? 사용법",
-                   command=lambda: ui.show_help(self.root, APP_TITLE, HELP, get_app_base_dir())).grid(row=0, column=4, sticky="e", padx=(8, 0))
-
-        self.content = ttk.Frame(self.root, padding=(14, 0, 14, 0))
-        self.content.grid(row=1, column=0, sticky="nsew")
-        self.content.columnconfigure(0, weight=1)
-        self.content.rowconfigure(0, weight=1)
-
-        main_outer, self.main_view = self._create_scrollable_view(self.content)
-        settings_outer, self.settings_view = self._create_scrollable_view(self.content)
-        self.log_view = ttk.Frame(self.content, padding=(0, 0, 0, 0))
-        self.view_frames = {
-            "main": main_outer,
-            "log": self.log_view,
-            "settings": settings_outer,
-        }
-        for frame in self.view_frames.values():
-            frame.grid(row=0, column=0, sticky="nsew")
-
-        self._build_main_view()
-        self._build_log_view()
-        self._build_settings_view()
-        self._sync_log_heights()
-
-        self.nav_bar = ttk.Frame(self.root, padding=(14, 10))
-        self.nav_bar.grid(row=2, column=0, sticky="ew")
-        for idx in range(3):
-            self.nav_bar.columnconfigure(idx, weight=1)
-        self.nav_buttons["main"] = ttk.Button(self.nav_bar, text="데이터 정리", command=lambda: self._show_view("main"))
-        self.nav_buttons["main"].grid(row=0, column=0, sticky="ew", padx=6)
-        self.nav_buttons["log"] = ttk.Button(self.nav_bar, text="로그 기록", command=lambda: self._show_view("log"))
-        self.nav_buttons["log"].grid(row=0, column=1, sticky="ew", padx=6)
-        self.nav_buttons["settings"] = ttk.Button(self.nav_bar, text="설정", command=lambda: self._show_view("settings"))
-        self.nav_buttons["settings"].grid(row=0, column=2, sticky="ew", padx=6)
-
-        self._show_view("main")
-
-    def _create_scrollable_view(self, parent):
-        outer = ttk.Frame(parent, padding=(0, 0, 0, 0))
-        outer.columnconfigure(0, weight=1)
-        outer.rowconfigure(0, weight=1)
-
-        canvas = tk.Canvas(outer, highlightthickness=0, borderwidth=0)
-        scrollbar = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
-        inner = ttk.Frame(canvas, padding=(0, 0, 0, 0))
-
-        inner.bind(
-            "<Configure>",
-            lambda _e, c=canvas, w=inner: c.configure(scrollregion=c.bbox("all"), width=c.winfo_width()),
-        )
-        canvas.bind(
-            "<Configure>",
-            lambda e, c=canvas, win=inner: c.itemconfigure(win._canvas_window, width=e.width),
-        )
-        canvas.configure(yscrollcommand=scrollbar.set)
-        inner._canvas_window = canvas.create_window((0, 0), window=inner, anchor="nw")  # type: ignore[attr-defined]
-
-        canvas.grid(row=0, column=0, sticky="nsew")
-        scrollbar.grid(row=0, column=1, sticky="ns")
-        self.scroll_canvases[str(id(outer))] = canvas
-        return outer, inner
-
-    def _build_main_view(self) -> None:
-        self.main_view.columnconfigure(0, weight=1)
-
-        source_card = self._make_card(self.main_view, "데이터 소스 설정", 0)
-        self._add_source_block(source_card, 0, "이미지 통합 폴더", self.image_root_var, self._choose_image_root)
-        self._add_source_block(source_card, 1, "측정 데이터 상위 폴더", self.data_root_var, self._choose_data_root)
-        self._add_spin_block(source_card, 2, "배경 제거 기준 (밝기 0~255)",
-                             "기본 12 · 이보다 어두우면 배경으로 보고 잘라냄 (크게 하면 어두운 테두리까지 잘림)", self.threshold_var, 1)
-        self._add_spin_block(source_card, 3, "자른 뒤 여백 (px)", "기본 20 · 제품 둘레에 남길 여백", self.padding_var, 1)
-
-        status_card = self._make_card(self.main_view, "현재 상태", 1)
-        status_row = ttk.Frame(status_card, style="Card.TFrame")
-        status_row.grid(row=0, column=0, sticky="ew", pady=(8, 0))
-        for idx in range(3):
-            status_row.columnconfigure(idx, weight=1)
-
-        status_box = ttk.Frame(status_row, padding=10, style="Panel.TFrame")
-        status_box.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
-        status_box.columnconfigure(0, weight=1)
-        self.status_badge = tk.Label(status_box, text="⌛", font=self._font(24, "bold"), width=3, height=1)
-        self.status_badge.grid(row=0, column=0, pady=(4, 2))
-        self.status_note_label = ttk.Label(status_box, textvariable=self.session_note_var, style="StatusNote.TLabel", anchor="center")
-        self.status_note_label.grid(row=1, column=0, sticky="ew", pady=(4, 0))
-        self.status_value_label = ttk.Label(status_box, textvariable=self.status_var, style="StatusValue.TLabel", anchor="center")
-        self.status_value_label.grid(row=2, column=0, sticky="ew", pady=(4, 0))
-
-        self.run_button = ttk.Button(status_row, text="▶\n실행", style="BigAction.TButton", command=self.start_run)
-        self.run_button.grid(row=0, column=1, sticky="nsew", padx=4)
-        self.run_button.configure(takefocus=False)
-        self.stop_button = ttk.Button(status_row, text="■\n중지", style="BigStop.TButton", command=self.stop_run, state="disabled")
-        self.stop_button.grid(row=0, column=2, sticky="nsew", padx=(8, 0))
-        self.stop_button.configure(takefocus=False)
-        self.progress = ttk.Progressbar(status_card, mode="determinate", maximum=100, value=0)
-        self.progress.grid(row=1, column=0, sticky="ew", pady=(10, 0))
-
-        result_card = self._make_card(self.main_view, "결과 파일", 2)
-        file_grid = ttk.Frame(result_card, style="Card.TFrame")
-        file_grid.grid(row=0, column=0, sticky="ew")
-        file_grid.columnconfigure(0, weight=1)
-        file_grid.columnconfigure(1, weight=1)
-        ttk.Label(file_grid, text="결과 엑셀 (crop_report.xlsx · 공정능력 시트 포함)", style="CardCaption.TLabel").grid(row=0, column=0, columnspan=2, sticky="w")
-        ttk.Label(file_grid, textvariable=self.main_result_var, style="FileValue.TLabel").grid(row=1, column=0, columnspan=2, sticky="w", pady=(5, 8))
-        result_actions = ttk.Frame(result_card)
-        result_actions.grid(row=1, column=0, sticky="ew")
-        for idx in range(2):
-            result_actions.columnconfigure(idx, weight=1)
-        ttk.Button(result_actions, text="엑셀 열기", command=self._open_main_excel).grid(row=0, column=0, sticky="ew", padx=(0, 6))
-        ttk.Button(result_actions, text="결과 폴더", command=self._open_result_folder).grid(row=0, column=1, sticky="ew", padx=(6, 0))
-
-        log_card = self._make_card(self.main_view, "실행 로그", 3)
-        top_row = ttk.Frame(log_card)
-        top_row.grid(row=0, column=0, sticky="ew", pady=(0, 6))
-        top_row.columnconfigure(0, weight=1)
-        ttk.Label(top_row, text="로그 파일", style="CardCaption.TLabel").grid(row=0, column=0, sticky="w")
-        actions = ttk.Frame(top_row)
-        actions.grid(row=0, column=1, sticky="e")
-        ttk.Button(actions, text="로그 열기", command=lambda: self._open_path(LOG_PATH)).pack(side="left")
-
-        preview_text_wrap = ttk.Frame(log_card, style="Panel.TFrame")
-        preview_text_wrap.columnconfigure(0, weight=1)
-        preview_text_wrap.rowconfigure(0, weight=1)
-        preview_handle = ttk.Frame(preview_text_wrap, height=10, style="Panel.TFrame", cursor="sb_v_double_arrow")
-        preview_handle.grid(row=0, column=0, sticky="ew")
-        ttk.Separator(preview_handle, orient="horizontal").pack(fill="x", padx=6, pady=4)
-        self.preview_text = tk.Text(preview_text_wrap, height=10, wrap="word", relief="flat", padx=12, pady=12, font=self._font(10))
-        self.preview_text.grid(row=1, column=0, sticky="nsew")
-        self.preview_text.configure(state="disabled")
-        preview_text_wrap.grid(row=1, column=0, sticky="nsew")
-        self._bind_log_resizer(preview_handle, self.preview_text, minimum_height=6, maximum_height=36)
-
-    def _build_log_view(self) -> None:
-        self.log_view.columnconfigure(0, weight=1)
-        self.log_view.rowconfigure(1, weight=1)
-        
-        top_bar = ttk.Frame(self.log_view, padding=(18, 10))
-        top_bar.grid(row=0, column=0, sticky="ew")
-        top_bar.columnconfigure(0, weight=1)
-        
-        ttk.Label(top_bar, textvariable=self.log_path_var, font=self._font(9)).grid(row=0, column=0, sticky="w")
-        
-        actions = ttk.Frame(top_bar)
-        actions.grid(row=0, column=1, sticky="e")
-        ttk.Button(actions, text="로그 파일 열기", command=lambda: self._open_path(LOG_PATH)).pack(side="left", padx=(0, 6))
-        ttk.Button(actions, text="로그 화면 지우기", command=self._clear_log).pack(side="left")
-
-        self.log_text = tk.Text(
-            self.log_view,
-            wrap="word",
-            relief="flat",
-            padx=20,
-            pady=20,
-            borderwidth=0,
-            highlightthickness=0,
-            font=self._font(10)
-        )
-        self.log_text.grid(row=1, column=0, sticky="nsew")
-        self.log_text.configure(state="disabled")
-
-    def _build_settings_view(self) -> None:
-        self.settings_view.columnconfigure(0, weight=1)
-        LBL_W = 22
-
-        general = self._make_card(self.settings_view, "일반", 0)
-        general.columnconfigure(1, weight=1)
-        ttk.Label(general, text="테마", style="CardCaption.TLabel", width=LBL_W).grid(row=0, column=0, sticky="w")
-        theme_combo = ttk.Combobox(general, state="readonly", values=["light", "dark"], textvariable=self.theme_name_var, width=18)
-        theme_combo.grid(row=0, column=1, sticky="w", padx=(12, 0))
-        theme_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_settings_changed(apply_theme=True))
-
-        ttk.Label(general, text="완료 후 자동 열기", style="CardCaption.TLabel", width=LBL_W).grid(row=1, column=0, sticky="w", pady=(10, 0))
-        auto_combo = ttk.Combobox(general, state="readonly", values=["none", "excel", "folder", "both"], textvariable=self.auto_open_var, width=18)
-        auto_combo.grid(row=1, column=1, sticky="w", padx=(12, 0), pady=(10, 0))
-        auto_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_settings_changed())
-
-        remember = ttk.Checkbutton(general, text="최근 사용 경로 기억", variable=self.remember_paths_var, command=self._on_settings_changed)
-        remember.grid(row=2, column=0, columnspan=2, sticky="w", pady=(10, 0))
-
-        analysis = self._make_card(self.settings_view, "분석 기본값", 1)
-        analysis.columnconfigure(1, weight=1)
-        ttk.Label(analysis, text="임계값 기본값", style="CardCaption.TLabel", width=LBL_W).grid(row=0, column=0, sticky="w")
-        ttk.Entry(analysis, textvariable=self.default_threshold_var, width=21).grid(row=0, column=1, sticky="w", padx=(12, 0))
-        ttk.Label(analysis, text="크롭 패딩 기본값", style="CardCaption.TLabel", width=LBL_W).grid(row=1, column=0, sticky="w", pady=(10, 0))
-        ttk.Entry(analysis, textvariable=self.default_padding_var, width=21).grid(row=1, column=1, sticky="w", padx=(12, 0), pady=(10, 0))
-        ttk.Button(analysis, text="현재 입력값 반영", command=self._apply_defaults_to_inputs).grid(row=2, column=0, columnspan=2, sticky="ew", pady=(12, 0))
-        ttk.Checkbutton(analysis, text="공정능력(Cp/Cpk) 시트 생성 — 측정 CSV 전체 기준 + 이미지 정리본 표시",
-                        variable=self.make_cap_var, command=self._on_settings_changed).grid(row=3, column=0, columnspan=2, sticky="w", pady=(12, 0))
-
-        paths = self._make_card(self.settings_view, "바로가기", 2)
-        btn_row = ttk.Frame(paths)
-        btn_row.grid(row=0, column=0, sticky="ew")
-        for idx in range(3):
-            btn_row.columnconfigure(idx, weight=1)
-        ttk.Button(btn_row, text="이미지 폴더", command=self._open_image_root).grid(row=0, column=0, sticky="ew", padx=(0, 6))
-        ttk.Button(btn_row, text="측정 폴더", command=self._open_data_root).grid(row=0, column=1, sticky="ew", padx=6)
-        ttk.Button(btn_row, text="로그 폴더", command=lambda: self._open_path(LOG_PATH.parent)).grid(row=0, column=2, sticky="ew", padx=(6, 0))
-
-        bottom = ttk.Frame(self.settings_view)
-        bottom.grid(row=3, column=0, sticky="ew", pady=(6, 0))
-        bottom.columnconfigure(0, weight=1)
-        ttk.Button(bottom, text="설정 저장", command=self._on_settings_changed).grid(row=0, column=0, sticky="e")
-
-    def _make_card(self, parent, title: str, row: int):
-        card = ttk.Frame(parent, padding=14, style="Card.TFrame")
-        sticky = "nsew" if parent is self.log_view else "ew"
-        card.grid(row=row, column=0, sticky=sticky, pady=(0, 10))
-        card.columnconfigure(0, weight=1)
-        ttk.Label(card, text=title, style="SectionTitle.TLabel").grid(row=0, column=0, sticky="w")
-        return card
-
-    def _add_source_block(self, parent, row: int, title: str, variable: tk.StringVar, command) -> None:
-        block = ttk.Frame(parent, padding=(0, 10, 0, 0), style="Card.TFrame")
-        block.grid(row=row + 1, column=0, sticky="ew")
-        block.columnconfigure(0, weight=1)
-        ttk.Label(block, text=title, style="CardCaption.TLabel").grid(row=0, column=0, sticky="w")
-        entry_row = ttk.Frame(block, style="Panel.TFrame", padding=8)
-        entry_row.grid(row=1, column=0, sticky="ew", pady=(6, 0))
-        entry_row.columnconfigure(0, weight=1)
-        ttk.Entry(entry_row, textvariable=variable).grid(row=0, column=0, sticky="ew")
-        ttk.Button(entry_row, text="찾아보기", command=command).grid(row=0, column=1, padx=(8, 0))
-        ttk.Button(entry_row, text="열기", command=lambda v=variable: self._open_path(Path(v.get().strip()))).grid(row=0, column=2, padx=(6, 0))
-        info = tk.StringVar(value="")                      # v0.7: 고른 폴더 미리보기 (Lot ID 폴더·CSV 개수)
-        ttk.Label(block, textvariable=info, style="Subtle.TLabel").grid(row=2, column=0, sticky="w", pady=(4, 0))
-        self.scan_vars[title] = info
-
-    def _add_spin_block(self, parent, row: int, title: str, desc: str, variable: tk.StringVar, step: int) -> None:
-        block = ttk.Frame(parent, padding=(0, 10, 0, 0), style="Card.TFrame")
-        block.grid(row=row + 1, column=0, sticky="ew")
-        block.columnconfigure(1, weight=1)
-        ttk.Label(block, text=title, style="CardCaption.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Label(block, text=desc, style="Subtle.TLabel").grid(row=1, column=0, sticky="w")
-        spin_wrap = ttk.Frame(block, style="Panel.TFrame", padding=6)
-        spin_wrap.grid(row=0, column=1, rowspan=2, sticky="e")
-        ttk.Button(spin_wrap, text="－", width=2, style="MiniSpin.TButton", command=lambda: self._adjust_number(variable, -step)).grid(row=0, column=0)
-        ttk.Entry(spin_wrap, textvariable=variable, width=6, justify="center").grid(row=0, column=1, padx=6)
-        ttk.Button(spin_wrap, text="＋", width=2, style="MiniSpin.TButton", command=lambda: self._adjust_number(variable, step)).grid(row=0, column=2)
-
-    def _bind_log_resizer(self, handle, text_widget, minimum_height: int, maximum_height: int) -> None:
-        handle.bind("<ButtonPress-1>", lambda e, t=text_widget: self._start_resize(e, t))
-        handle.bind("<B1-Motion>", lambda e, t=text_widget, mn=minimum_height, mx=maximum_height: self._perform_resize(e, t, mn, mx))
-        handle.bind("<ButtonRelease-1>", self._stop_resize)
-
-    def _start_resize(self, event, text_widget) -> None:
-        self._drag_target = text_widget
-        self._drag_start_y = event.y_root
-        self._drag_start_height = int(text_widget.cget("height"))
-
-    def _perform_resize(self, event, text_widget, minimum_height: int, maximum_height: int) -> None:
-        if self._drag_target is not text_widget:
-            return
-        delta = event.y_root - self._drag_start_y
-        new_height = max(minimum_height, min(maximum_height, self._drag_start_height + int(delta / 10)))
-        text_widget.configure(height=new_height)
-        if text_widget is self.log_text and self.preview_text is not None:
-            self.preview_text.configure(height=new_height)
-        elif text_widget is self.preview_text and self.log_text is not None:
-            self.log_text.configure(height=new_height)
-        text_widget.update_idletasks()
-
-    def _stop_resize(self, _event) -> None:
-        self._drag_target = None
-
-    def _sync_log_heights(self) -> None:
-        if self.preview_text is None or self.log_text is None:
-            return
-        try:
-            full_height = int(self.log_text.cget("height"))
-            self.preview_text.configure(height=full_height)
-        except (tk.TclError, ValueError):
+            with self.log_path.open("a", encoding="utf-8") as f:
+                f.write(f"[{now:%Y-%m-%d %H:%M:%S}] {msg}\n")
+        except OSError:
             pass
 
-    def _adjust_number(self, variable: tk.StringVar, delta: int) -> None:
-        value = self._safe_int(variable.get(), 0) + delta
-        variable.set(str(max(0, value)))
+    def _post(self, fn, *args):
+        self._events.put((fn, args))
 
-    def _choose_image_root(self) -> None:
-        path = filedialog.askdirectory(title="이미지 통합 폴더 선택", initialdir=self.image_root_var.get().strip() or None)
-        if path:
-            self.image_root_var.set(path)
-            self._on_settings_changed(save_only=self.remember_paths_var.get())
-            self._scan("이미지 통합 폴더")
-
-    def _choose_data_root(self) -> None:
-        path = filedialog.askdirectory(title="측정 데이터 상위 폴더 선택", initialdir=self.data_root_var.get().strip() or None)
-        if path:
-            self.data_root_var.set(path)
-            self._on_settings_changed(save_only=self.remember_paths_var.get())
-            self._scan("측정 데이터 상위 폴더")
-
-    # ---- v0.7: 폴더 미리보기 — 실행 전에 Lot ID 폴더·측정 CSV 개수를 보여 줘서 잘못 고른 폴더를 바로 알 수 있게
-    def _scan_all(self) -> None:
-        for title in self.scan_vars:
-            self._scan(title)
-
-    def _scan(self, title: str) -> None:
-        var = self.scan_vars.get(title)
-        raw = (self.image_root_var if title == "이미지 통합 폴더" else self.data_root_var).get().strip()
-        if var is None:
-            return
-        if not raw:
-            var.set("")
-            return
-        var.set("폴더 확인 중…")
-        threading.Thread(target=self._scan_worker, args=(title, Path(raw)), daemon=True).start()
-
-    def _scan_worker(self, title: str, root: Path) -> None:
-        if not root.is_dir():
-            msg = "⚠ 폴더가 없습니다 — 경로를 확인하세요"
-        elif title == "이미지 통합 폴더":
-            n_dir = n_img = 0
-            try:                                   # v0.8: 폴더를 한 번만 훑음 (예전엔 세 번)
-                for dirpath, _dirs, files in os.walk(root):
-                    k = sum(1 for f in files if os.path.splitext(f)[1].lower() in SCAN_IMAGE_EXTS)
-                    n_img += k
-                    if k and dirpath != str(root):
-                        n_dir += 1
-            except OSError:
-                pass
-            msg = (f"✓ 이미지가 든 Lot ID 폴더 {n_dir:,}개 · 이미지 {n_img:,}장" if n_dir
-                   else "⚠ 이미지가 든 폴더가 없습니다 — 한 단계 위·아래 폴더인지 확인")
-        else:
-            n_csv = n_all = 0
-            try:                                   # v0.8: 한 번만 훑고, 이 툴의 결과 폴더(이미지 수천 장)는 건너뜀
-                for _dirpath, dirs, files in os.walk(root):
-                    dirs[:] = [d for d in dirs if not d.endswith(OUTPUT_DIR_SUFFIXES)]
-                    for f in files:
-                        if f.lower().endswith(".csv"):
-                            n_all += 1
-                            n_csv += "lmk" in f.lower()
-            except OSError:
-                pass
-            msg = (f"✓ 측정 CSV(LMK6) {n_csv:,}개" + (f" · 다른 CSV {n_all - n_csv:,}개" if n_all > n_csv else "")
-                   if n_csv else ("⚠ LMK6 CSV가 없습니다" + (f" (CSV {n_all}개는 있음)" if n_all else "")
-                                  + " — 폴더를 확인하세요"))
-        self.root.after(0, self.scan_vars[title].set, msg)
-
-    # ---- v0.7: 진행 막대 (로그의 '진행: n/N'을 단계 비율로)
-    def _on_progress_line(self, line: str) -> None:
-        m = PROGRESS_RE.search(line)
-        if not m:
-            return
-        stage, cur, tot = m.group(1), int(m.group(2)), int(m.group(3))
-        lo, hi, name = PROGRESS_STAGES[stage]
-        pct = lo + (hi - lo) * cur / max(1, tot)
-        self.progress.configure(mode="determinate", maximum=100, value=pct)
-        self.session_note_var.set(f"{name} {cur:,}/{tot:,}  ·  {pct:.0f}%")
-
-    def _show_view(self, name: str) -> None:
-        self.current_view = name
-        self.view_frames[name].tkraise()
-        canvas = self.scroll_canvases.get(str(id(self.view_frames[name])))
-        if canvas is not None:
-            canvas.yview_moveto(0)
-        self._apply_theme()
-
-    def _on_mousewheel(self, event) -> None:
-        canvas = self.scroll_canvases.get(str(id(self.view_frames.get(self.current_view))))
-        if canvas is not None:
-            canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-
-    def _on_settings_changed(self, apply_theme: bool = False, save_only: bool = True) -> None:
-        self.settings["default_threshold"] = self._safe_int(self.default_threshold_var.get(), 12)
-        self.settings["default_padding"] = self._safe_int(self.default_padding_var.get(), 20)
-        self._save_settings()
-        if apply_theme:
-            self._apply_theme()
-        if not save_only:
-            self.threshold_var.set(str(self.settings["default_threshold"]))
-            self.padding_var.set(str(self.settings["default_padding"]))
-
-    def _apply_defaults_to_inputs(self) -> None:
-        self._on_settings_changed(save_only=False)
-        messagebox.showinfo("설정 적용", "기본 설정값을 현재 입력칸에 반영했습니다.")
-
-    def _apply_theme(self) -> None:
-        theme = THEMES.get(self.theme_name_var.get(), THEMES["light"])
-        self.root.configure(bg=theme["app_bg"])
-        self.style.configure("Card.TFrame", background=theme["card_bg"], relief="flat")
-        self.style.configure("Panel.TFrame", background=theme["panel_bg"], relief="flat")
-        self.style.configure("SectionTitle.TLabel", background=theme["card_bg"], foreground=theme["text"], font=self._font(14, "bold"))
-        self.style.configure("CardCaption.TLabel", background=theme["card_bg"], foreground=theme["subtext"], font=self._font(10, "bold"))
-        self.style.configure("CardValue.TLabel", background=theme["card_bg"], foreground=theme["text"], font=self._font(11, "bold"))
-        self.style.configure("FileValue.TLabel", background=theme["card_bg"], foreground=theme["text"], font=self._font(11, "bold"))
-        self.style.configure("StatusNote.TLabel", background=theme["panel_bg"], foreground=theme["subtext"], font=self._font(11, "bold"))
-        self.style.configure("StatusValue.TLabel", background=theme["panel_bg"], foreground=theme["accent"], font=self._font(14, "bold"))
-        self.style.configure("Subtle.TLabel", background=theme["card_bg"], foreground=theme["subtext"], font=self._font(9))
-        self.style.configure("TLabel", background=theme["card_bg"], foreground=theme["text"], font=self._font(10))
-        self.style.configure("TFrame", background=theme["app_bg"])
-        self.style.configure("TButton", font=self._font(9, "bold"), padding=6, anchor="center")
-        self.style.configure("BigAction.TButton", font=self._font(13, "bold"), padding=10, anchor="center", justify="center",
-                             background=theme["accent"], foreground="#ffffff")        # v0.7: 다른 툴처럼 파란 실행 버튼
-        self.style.map("BigAction.TButton", background=[("disabled", "#94a3b8"), ("active", "#1d4ed8")],
-                       foreground=[("disabled", "#ffffff")])
-        self.style.configure("BigStop.TButton", font=self._font(13, "bold"), padding=10, anchor="center", justify="center")
-        self.style.configure("MiniSpin.TButton", font=self._font(8, "bold"), padding=2)
-        self.style.configure("TEntry", fieldbackground=theme["panel_bg"], foreground=theme["text"], font=self._font(10))
-        self.style.configure("TCombobox", fieldbackground=theme["panel_bg"], foreground=theme["text"], font=self._font(10))
-        self.style.configure("TCheckbutton", background=theme["card_bg"], foreground=theme["text"], font=self._font(10))
-        self.style.configure("Horizontal.TProgressbar", troughcolor=theme["muted_btn"], background=theme["accent"], bordercolor=theme["border"], lightcolor=theme["accent"], darkcolor=theme["accent"])
-
-        self.header.configure(style="Header.TFrame")
-        self.style.configure("Header.TFrame", background=theme["header_bg"])
-        self.style.configure("Header.TLabel", background=theme["header_bg"], foreground=theme["text"], font=self._font(20, "bold"))
-        self.style.configure("HeaderAuthor.TLabel", background=theme["header_bg"], foreground=theme["subtext"], font=self._font(10, "bold"))
-        
-        self.header_icon.configure(bg=theme["header_bg"], fg=theme["accent"])
-        self.header_status.configure(background=theme["header_bg"], foreground=theme["accent"])
-        self.nav_bar.configure(style="Nav.TFrame")
-        self.style.configure("Nav.TFrame", background=theme["nav_bg"])
-        for canvas in self.scroll_canvases.values():
-            canvas.configure(bg=theme["app_bg"])
-
-        if self.preview_text is not None:
-            self.preview_text.configure(bg=theme["log_bg"], fg=theme["log_fg"], insertbackground=theme["log_fg"])
-        if self.log_text is not None:
-            self.log_text.configure(bg=theme["log_bg"], fg=theme["log_fg"], insertbackground=theme["log_fg"])
-        if self.status_badge is not None:
-            self.status_badge.configure(bg=theme["accent_soft"], fg=theme["accent"])
-        self._refresh_status_display()
-
-        for name, button in self.nav_buttons.items():
-            if name == self.current_view:
-                button.configure(style="ActiveNav.TButton")
-            else:
-                button.configure(style="NavBtn.TButton")
-        self.style.configure("NavBtn.TButton", background=theme["muted_btn"], foreground=theme["text"], padding=10)
-        self.style.map("NavBtn.TButton", background=[("active", theme["accent_soft"])])
-        self.style.configure("ActiveNav.TButton", background=theme["accent"], foreground="#ffffff", padding=10)
-        self.style.map("ActiveNav.TButton", background=[("active", theme["accent"])])
-
-    def _append_log(self, text: str) -> None:
-        for widget in (self.preview_text, self.log_text):
-            if widget is None:
-                continue
-            widget.configure(state="normal")
-            widget.insert("end", text)
-            if widget is self.preview_text:
-                lines = widget.get("1.0", "end-1c").splitlines()
-                if len(lines) > self.preview_limit:
-                    widget.delete("1.0", f"{len(lines) - self.preview_limit + 1}.0")
-            widget.see("end")
-            widget.configure(state="disabled")
-
-    def _refresh_status_display(self) -> None:
-        status = self.status_var.get().strip()
-        theme = THEMES.get(self.theme_name_var.get(), THEMES["light"])
-        icon = "⌛"
-        fg = theme["accent"]
-        bg = theme["accent_soft"]
-        if "실행" in status:
-            icon = "▶"
-            fg = theme["accent"]
-            bg = theme["accent_soft"]
-        elif "완료" in status:
-            icon = "✓"
-            fg = "#15803d"
-            bg = "#dcfce7" if self.theme_name_var.get() == "light" else "#14532d"
-        elif "중지" in status:
-            icon = "■"
-            fg = theme["danger"]
-            bg = "#ffedd5" if self.theme_name_var.get() == "light" else "#451a03"
-        elif "오류" in status:
-            icon = "!"
-            fg = "#dc2626"
-            bg = "#fee2e2" if self.theme_name_var.get() == "light" else "#450a0a"
-        if self.status_badge is not None:
-            self.status_badge.configure(text=icon, fg=fg, bg=bg)
-        self.style.configure("StatusValue.TLabel", background=theme["panel_bg"], foreground=fg, font=self._font(14, "bold"))
-
-    def _poll_log_queue(self) -> None:
+    def _poll(self):
         while True:
             try:
-                message = self.log_queue.get_nowait()
+                fn, args = self._events.get_nowait()
             except queue.Empty:
                 break
-            self._append_log(message)
-            self._on_progress_line(message)
-        self.root.after(120, self._poll_log_queue)
+            fn(*args)
+        self.root.after(POLL_MS, self._poll)
 
-    def start_run(self) -> None:
-        if self.worker and self.worker.is_alive():
-            messagebox.showinfo("실행 중", "현재 작업이 진행 중입니다.")
-            return
+    # ---- 폴더 고르기
+    def _state(self) -> dict:
+        return {"image": self.ent_image.get().strip(), "data": self.ent_data.get().strip(),
+                "save_dir": self.ent_save.get().strip(), "auto": self._auto}
 
-        image_root = Path(self.image_root_var.get().strip())
-        data_root = Path(self.data_root_var.get().strip())
+    @staticmethod
+    def _set(entry, value):
+        ui.set_entry(entry, value)
 
-        if not image_root.exists() or not image_root.is_dir():
-            messagebox.showerror("입력 오류", "이미지 통합 폴더 경로를 확인하세요.")
-            return
-        if not data_root.exists() or not data_root.is_dir():
-            messagebox.showerror("입력 오류", "측정 데이터 상위 폴더 경로를 확인하세요.")
-            return
+    def _show_note(self, text, log=False):
+        if text:
+            self.lbl_note.config(text=text)
+            self.lbl_note.pack(fill="x", pady=(6, 0))
+            if log:
+                self.log(text)
+        else:
+            self.lbl_note.pack_forget()
 
-        try:
-            threshold = int(self.threshold_var.get().strip())
-            padding = int(self.padding_var.get().strip())
-        except ValueError:
-            messagebox.showerror("입력 오류", "임계값과 패딩은 숫자로 입력해야 합니다.")
-            return
-
+    def _apply(self, new, lines):
+        self._auto = new["auto"]
+        for ent, key in ((self.ent_image, "image"), (self.ent_data, "data"), (self.ent_save, "save_dir")):
+            if ent.get().strip() != new[key]:
+                self._set(ent, new[key])
+        for line in lines:
+            self.log(line)
+        self._show_note(" ".join(ln for ln in lines if ln.startswith("⚠")))
         self._save_settings()
-        self.cancel_requested.clear()
-        self.latest_result = None
-        self.status_var.set("실행 중")
-        self.session_note_var.set("작업이 진행 중입니다")
-        self.main_result_var.set("작업이 진행 중입니다.")
-        self._refresh_status_display()
-        self.run_button.configure(state="disabled")
-        self.stop_button.configure(state="normal")
-        self.progress.configure(mode="determinate", maximum=100, value=1)
-        for widget in (self.preview_text, self.log_text):
-            if widget is None:
-                continue
-            widget.configure(state="normal")
-            widget.delete("1.0", "end")
-            widget.configure(state="disabled")
+        image, data = new["image"], new["data"]
+        if image:
+            threading.Thread(target=lambda: self.log("폴더 확인: " + inputs.folder_summary(image, data)), daemon=True).start()
 
-        self._make_capability = bool(self.make_cap_var.get())   # 작업 스레드에서 Tk 변수를 읽지 않도록 미리 저장
-        self.worker = threading.Thread(
-            target=self._run_worker,
-            args=(image_root, data_root, threshold, padding),
-            daemon=True,
-        )
-        self.worker.start()
+    def browse_image(self):
+        p = filedialog.askdirectory(title="BU Image 폴더 선택 (날짜 폴더를 골라도 됩니다)",
+                                    initialdir=os.path.dirname(self.ent_image.get().strip()) or None)
+        if p:
+            self._apply(*inputs.select_image(self._state(), p))
 
-    def _run_worker(self, image_root: Path, data_root: Path, threshold: int, padding: int) -> None:
-        writer = QueueWriter(self.log_queue, LOG_PATH)
-        PipelineCancelled, run_pipeline = get_pipeline()
-        try:
-            with redirect_stdout(writer), redirect_stderr(writer):
-                print("=" * 70)
-                print(f"{APP_NAME} 실행 시작")
-                print(f"이미지 통합 폴더: {image_root}")
-                print(f"측정 데이터 폴더: {data_root}")
-                print(f"비검정 임계값: {threshold}")
-                print(f"크롭 패딩: {padding}")
-                print(f"로그 파일: {LOG_PATH}")
-                result = run_pipeline(
-                    image_root,
-                    data_root,
-                    threshold,
-                    padding,
-                    cancel_check=self.cancel_requested.is_set,
-                    make_capability=self._make_capability,
-                )
-                print(f"실행 완료: {result.get('excel_path', 'N/A')}")
-                print("=" * 70)
-                writer.flush()
-            self.root.after(0, self._on_success, result)
-        except PipelineCancelled as exc:
-            writer.write(f"실행 중지: {exc}\n")
-            writer.write("=" * 70 + "\n")
-            writer.flush()
-            self.root.after(0, self._on_cancelled, str(exc))
-        except Exception as exc:
-            writer.write(f"실행 오류: {exc}\n")
-            writer.write("=" * 70 + "\n")
-            writer.flush()
-            self.root.after(0, self._on_failure, ui.friendly_error(exc))
+    def browse_data(self):
+        p = filedialog.askdirectory(title="측정 데이터 폴더 선택 (LMK6DataLog.csv가 있는 곳)",
+                                    initialdir=self.ent_data.get().strip() or None)
+        if p:
+            self._apply(*inputs.select_data(self._state(), p))
 
-    def _on_success(self, result: dict) -> None:
-        self.latest_result = result
-        self.progress.configure(value=100)
-        self.run_button.configure(state="normal")
-        self.stop_button.configure(state="disabled")
-        self.status_var.set("완료")
-        self.session_note_var.set("DATA 정리 완료")
-        self.main_result_var.set(Path(result["excel_path"]).name if result.get("excel_path") else "생성됨")
-        self._refresh_status_display()
-        self._append_log(
-            f"\n완료: {result.get('excel_path', '')}\n"
-        )
-        self._handle_auto_open()        # v0.7: 완료 팝업 없이 상태·결과 파일 이름으로 알림
+    def browse_save(self):
+        p = filedialog.askdirectory(title="저장 폴더 선택", initialdir=self.ent_save.get().strip() or None)
+        if p:
+            self._set(self.ent_save, p)
+            self._save_settings()
+            self.log(f"저장 폴더를 직접 설정했습니다: {p}")
 
-    def _handle_auto_open(self) -> None:
-        if not self.latest_result or not self.latest_result.get("excel_path"):
+    # ---- 실행
+    def _numbers(self) -> tuple[int, int] | None:
+        t, p = self.var_threshold.get().strip(), self.var_padding.get().strip()
+        if not (t.isdecimal() and int(t) <= 255):
+            messagebox.showwarning("알림", "배경 제거 기준은 0~255 숫자로 입력해 주세요. (기본 12)")
+            return None
+        if not (p.isdecimal() and int(p) <= MAX_PADDING):
+            messagebox.showwarning("알림", f"자른 뒤 여백은 0~{MAX_PADDING} 숫자로 입력해 주세요. (기본 20)")
+            return None
+        return int(t), int(p)
+
+    def start_process(self):
+        if self.running:
             return
-        auto_open = self.auto_open_var.get()
-        if auto_open == "excel":
-            self._open_result(self.latest_result["excel_path"])
-        elif auto_open == "folder":
-            self._open_path(Path(self.latest_result["excel_path"]).parent)
-        elif auto_open == "both":
-            self._open_result(self.latest_result["excel_path"])
-            self._open_path(Path(self.latest_result["excel_path"]).parent)
-
-    def _on_cancelled(self, message: str) -> None:
-        self.progress.configure(value=0)
-        self.run_button.configure(state="normal")
-        self.stop_button.configure(state="disabled")
-        self.status_var.set("중지됨")
-        self.session_note_var.set("사용자 요청으로 중지")
-        self.main_result_var.set("사용자 요청으로 작업이 중지되었습니다.")
-        self._refresh_status_display()
-        self._append_log(f"\n중지: {message}\n")
-        messagebox.showinfo("중지됨", message)
-
-    def _on_failure(self, error_message: str) -> None:
-        self.progress.configure(value=0)
-        self.run_button.configure(state="normal")
-        self.stop_button.configure(state="disabled")
-        self.status_var.set("오류 발생")
-        self.session_note_var.set("실행 중 오류 발생")
-        self.main_result_var.set("오류로 인해 결과 파일이 생성되지 않았습니다.")
-        self._refresh_status_display()
-        self._append_log(f"\n오류: {error_message}\n")
-        messagebox.showerror("실행 오류", error_message)
-
-    def stop_run(self) -> None:
-        if self.worker and self.worker.is_alive():
-            self.cancel_requested.set()
-            self.status_var.set("중지 요청됨")
-            self.session_note_var.set("현재 단계 완료 후 안전 중지")
-            self._refresh_status_display()
-            self.stop_button.configure(state="disabled")
-            self._append_log("\n중지 요청: 현재 단계 완료 후 안전하게 작업을 멈춥니다.\n")
-
-    def _open_result(self, result_path: str | Path) -> None:
-        try:
-            os.startfile(str(result_path))
-        except OSError as exc:
-            messagebox.showerror("열기 실패", ui.friendly_error(exc))
-
-    def _open_path(self, path: Path) -> None:
-        try:
-            if not str(path).strip():
+        s = self._state()
+        for label, path in (("BU Image 폴더", s["image"]), ("측정 데이터 폴더", s["data"]), ("저장 폴더", s["save_dir"])):
+            if not path:
+                messagebox.showwarning("알림", f"{label}를 지정해 주세요.")
                 return
-            os.startfile(str(path))
+            if not os.path.isdir(path):
+                messagebox.showwarning("알림", f"{label}가 없습니다.\n{path}\n\n→ '찾기'로 다시 골라 주세요.")
+                return
+        numbers = self._numbers()
+        if numbers is None:
+            return
+        self._save_settings(numbers)
+        self._show_note(inputs.mismatch_note(s), log=True)
+        day = {"name": os.path.basename(os.path.dirname(s["image"])), "folder": s["save_dir"], "image": s["image"], "data": s["data"]}
+        self._begin("처리 중")
+        threading.Thread(target=self._run_single, args=(day, numbers, bool(self.var_cpk.get())), daemon=True).start()
+
+    def _begin(self, status):
+        self.running = True
+        self._cancel.clear()
+        self.btn_run.start()
+        self.btn_batch.config(text=STOP_TEXT, state="normal")
+        self.status.set(status)
+
+    def _run_day(self, day, numbers, make_cpk, progress) -> dict:
+        """한 날짜 실행. 실패해도 예외 대신 결과로 돌려줌 (연속 정리에서 다음 날짜 계속)"""
+        result = {"name": day["name"], "ok": False, "out": None, "error": "", "cancelled": False}
+        try:
+            cancelled, run_pipeline = get_pipeline()
+        except Exception as exc:
+            self.log(f"❌ 에러: {exc}")
+            return {**result, "error": ui.friendly_error(exc)}
+        try:
+            res = run_pipeline(Path(day["image"]), Path(day["data"]), *numbers, cancel_check=self._cancel.is_set,
+                               make_capability=make_cpk, save_dir=Path(day["folder"]), log=self.log, progress=progress)
+            return {**result, "ok": True, "out": str(res["excel_path"])}
+        except cancelled as exc:
+            self.log(str(exc))
+            return {**result, "error": "중지됨", "cancelled": True}
+        except Exception as exc:
+            self.log(f"❌ 에러: {exc}")
+            return {**result, "error": ui.friendly_error(exc)}
+
+    def _run_single(self, day, numbers, make_cpk):
+        r = self._run_day(day, numbers, make_cpk, lambda p, t: self._post(self.btn_run.progress, p, t))
+        self._post(self._single_done, r)
+
+    def _single_done(self, r):
+        self._show_result(r)
+        self._finish(r["ok"], "완료" if r["ok"] else ("중지됨" if r["cancelled"] else "오류"))
+        if r["error"] and not r["cancelled"]:
+            messagebox.showerror("오류", r["error"])
+
+    def _show_result(self, r, prefix=""):
+        if not r["out"]:
+            return
+        self.last_saved_file = r["out"]
+        self.result_var.set(f"결과 파일: {prefix}{os.path.basename(r['out'])}")
+        for b in (self.btn_open_f, self.btn_open_d):
+            b.config(state="normal")
+
+    def _finish(self, ok, status):
+        self.running = False
+        self.btn_run.finish(ok)
+        self.btn_batch.config(text=BATCH_TEXT, state="normal")
+        self.status.set(status)
+
+    # ---- 여러 날짜 연속 정리 · 중지
+    def start_batch(self):
+        if self.running:
+            self.stop()
+            return
+        day = os.path.dirname(self.ent_image.get().strip())
+        dlg = batch.BatchDialog(self.root, os.path.dirname(day) if day else "", inputs.scan_days)
+        self.root.wait_window(dlg)
+        if dlg.result:
+            self.run_days(dlg.result)
+
+    def stop(self):
+        self._cancel.set()
+        self.btn_batch.config(text="중지하는 중…", state="disabled")
+        self.log("중지 요청: 하던 작업을 안전하게 멈춥니다.")
+
+    def run_days(self, days):
+        numbers = self._numbers()
+        if numbers is None:
+            return
+        self._save_settings(numbers)
+        self._begin(f"연속 정리 0/{len(days)}")
+        self.log(f"여러 날짜 연속 정리 시작: {len(days)}일")
+        threading.Thread(target=self._run_batch, args=(days, numbers, bool(self.var_cpk.get())), daemon=True).start()
+
+    def _run_batch(self, days, numbers, make_cpk):
+        results = batch.run_days(
+            days, lambda day, step: self._run_day(day, numbers, make_cpk, step), self.log, stop=self._cancel.is_set,
+            on_day=lambda i, n, r: self._post(self._day_done, i, n, r),
+            progress=lambda p, t: self._post(self.btn_run.progress, p, t))
+        self._post(self._batch_done, results, len(days))
+
+    def _day_done(self, i, n, r):
+        text = "정리 완료" if r["ok"] else f"확인 필요: {r['error'].splitlines()[0]}"
+        self.log(f"🔔 [{i}/{n}] {r['name']} {text}")
+        self.status.set(f"연속 정리 {i}/{n} · {r['name']} {'완료' if r['ok'] else '확인 필요'}")
+        self.root.bell()
+        self._show_result(r, f"{r['name']} / ")
+
+    def _batch_done(self, results, total):
+        bad = [r for r in results if not r["ok"]]
+        good = len(results) - len(bad)
+        self._finish(good == total, f"연속 정리 {good}/{total} 완료")
+        self.log(f"여러 날짜 연속 정리 끝: 완료 {good}일 · 확인 필요 {len(bad)}일 · 실행 안 함 {total - len(results)}일")
+        failed = [r for r in bad if not r["cancelled"]]
+        if failed:
+            messagebox.showwarning("연속 정리", "확인이 필요한 날짜가 있습니다.\n\n"
+                                   + "\n".join(f"• {r['name']}: {r['error'].splitlines()[0]}" for r in failed))
+
+    # ---- 결과 열기
+    def open_last_file(self):
+        if self.last_saved_file:
+            self._open(self.last_saved_file)
+
+    def open_last_folder(self):
+        if self.last_saved_file:
+            self._open(os.path.dirname(self.last_saved_file))
+
+    @staticmethod
+    def _open(path):
+        try:
+            ui.open_path(path)
         except OSError as exc:
             messagebox.showerror("열기 실패", ui.friendly_error(exc))
-
-    def _open_main_excel(self) -> None:
-        if self.latest_result and self.latest_result.get("excel_path"):
-            self._open_result(self.latest_result["excel_path"])
-
-    def _open_result_folder(self) -> None:
-        if self.latest_result and self.latest_result.get("excel_path"):
-            self._open_path(Path(self.latest_result["excel_path"]).parent)
-
-    def _open_image_root(self) -> None:
-        raw = self.image_root_var.get().strip()
-        if raw:
-            self._open_path(Path(raw))
-
-    def _open_data_root(self) -> None:
-        raw = self.data_root_var.get().strip()
-        if raw:
-            self._open_path(Path(raw))
-
-    def _clear_log(self) -> None:
-        for widget in (self.preview_text, self.log_text):
-            if widget is None:
-                continue
-            widget.configure(state="normal")
-            widget.delete("1.0", "end")
-            widget.configure(state="disabled")
-        try:
-            LOG_PATH.write_text("", encoding="utf-8")
-        except OSError:
-            pass
 
 
 def main() -> None:
     root = tk.Tk()
-    app = BUOrganizeApp(root)
+    BUImageApp(root)
     root.mainloop()
 
 

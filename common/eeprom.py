@@ -17,9 +17,11 @@ TABLE_NAME = "EEPROM_번지표.json"
 DEFAULT_TABLE = {"VMA129BLAC01": {"address": 59, "format": "auto"},
                  "VDA129BLAC01": {"address": 59, "format": "auto"}}
 FORMATS = ("auto", "hex", "dec")
+MAX_ADDRESS = 255
 VALUE, ADDR = "EEPROM_Value", "EEPROM_Addr"           # 정리 결과에 붙이는 열
 COL_RE = re.compile(r"^EEPROM_\d+$")
 HEX_RE = re.compile(r"^(?:0x)?([0-9a-f]+)$", re.I)
+CODE_RE = re.compile(r"V[A-Z]{2}\d{3}[A-Z]{4}\d{2}")
 DEC_RE = re.compile(r"^(\d+)(?:\.0+)?$")
 HEX_SIGN_RE = re.compile(r"^(?:0x[0-9a-f]{1,2}|[0-9a-f]?[a-f]|[a-f][0-9a-f])$", re.I)   # 글자 A~F가 든 1바이트
 
@@ -55,7 +57,7 @@ def to_hex(value, base: str = "hex"):
 def _entry(code: str, item) -> dict:
     addr = item.get("address") if isinstance(item, dict) else None
     fmt = item.get("format", "auto") if isinstance(item, dict) else None
-    if not isinstance(addr, int) or isinstance(addr, bool) or addr < 0 or fmt not in FORMATS:
+    if not isinstance(addr, int) or isinstance(addr, bool) or not 0 <= addr <= MAX_ADDRESS or fmt not in FORMATS:
         raise ValueError(f"EEPROM 번지표의 '{code}' 항목이 잘못되었습니다. "
                          'address는 숫자, format은 auto·hex·dec 중 하나여야 합니다 (예: {"address": 59, "format": "auto"})')
     return {"address": addr, "format": fmt}
@@ -65,7 +67,7 @@ def load_table(path) -> dict:
     """번지표 파일을 읽음. 없으면 기본 번지표로 만듦. 잘못된 내용이면 ValueError"""
     p = Path(path)
     if not p.exists():
-        p.write_text(json.dumps({"models": DEFAULT_TABLE}, ensure_ascii=False, indent=2), encoding="utf-8")
+        save_table(p, DEFAULT_TABLE)
     try:
         raw = json.loads(p.read_text(encoding="utf-8-sig"))
     except (UnicodeDecodeError, ValueError) as exc:
@@ -74,6 +76,50 @@ def load_table(path) -> dict:
     if not isinstance(models, dict):
         raise ValueError(f"EEPROM 번지표에 'models' 항목이 없습니다: {p}")
     return {str(code).strip().upper(): _entry(code, item) for code, item in models.items()}
+
+
+def valid_code(code: str) -> bool:
+    """LotID에서 찾는 모델 코드 형식인지 (예: VMA129BLAC01)"""
+    return bool(CODE_RE.fullmatch(code or ""))
+
+
+def save_table(path, table: dict) -> None:
+    """번지표 저장. 잘못된 항목이 있으면 파일을 바꾸지 않고 ValueError"""
+    checked = {code: _entry(code, item) for code, item in table.items()}
+    p = Path(path)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"models": checked}, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(p)
+
+
+# ------------------------------------------------------------------ 고른 파일의 모델 · 번지
+def _read_header(path, **kw) -> pd.DataFrame:
+    if Path(path).suffix.lower() != ".csv":
+        return pd.read_excel(path, dtype=str, **kw)
+    try:
+        return pd.read_csv(path, dtype=str, encoding="utf-8-sig", **kw)
+    except UnicodeDecodeError:
+        return pd.read_csv(path, dtype=str, encoding="cp949", **kw)
+
+
+def file_info(path) -> dict:
+    """색좌표 파일에 있는 모델 코드와 EEPROM 번지 목록 (읽지 못하면 빈 목록)"""
+    empty = {"codes": [], "addresses": []}
+    if not path or not Path(path).exists():
+        return empty
+    try:
+        cols = [str(c) for c in _read_header(path, nrows=0).columns]
+        ids = _read_header(path, usecols=["Panel_ID"])["Panel_ID"] if "Panel_ID" in cols else pd.Series(dtype=str)
+    except Exception:
+        return empty
+    cleaned = ids.dropna().astype(str).str.replace(r"[\s_-]+", "", regex=True).str.upper()
+    return {"codes": sorted(set(cleaned.map(model_code)) - {""}),
+            "addresses": sorted(int(c.split("_")[1]) for c in cols if COL_RE.match(c))}
+
+
+def missing_models(info: dict, table: dict) -> list[str]:
+    """번지표에 없는 모델 코드 (EEPROM 열이 없는 파일이면 빈 목록)"""
+    return [c for c in info["codes"] if c not in table] if info["addresses"] else []
 
 
 # ------------------------------------------------------------------ 표에 적용

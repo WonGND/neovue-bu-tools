@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from batch import run_days, scan_folders
 from eeprom import HEX_RE, to_hex
 
 # 색좌표 파일 이름은 호기마다 다름 — 4호기 CA410DataLog, 3호기 LVDataLog
@@ -14,7 +15,7 @@ NAME_KEYS = {"CA410": ("ca410", "lvdatalog"), "LMK6": ("lmk6",)}
 LABELS = {"CA410": "색좌표(CA410/LV)", "LMK6": "LMK6(BU/WU)"}
 DATA_EXTS = (".csv", ".xlsx", ".xls")
 RESULT_PREFIX = "Daily data 통합정리_"
-SKIP_DIR_PREFIX = "BU Image"              # 이미지 수천 장이 든 폴더는 훑지 않음
+IMAGE_DIR, IMAGE_RESULT_PREFIX = "BU Image", "BU_Image 정리_"
 
 
 # ------------------------------------------------------------------ EEPROM (16진수 글자)
@@ -123,11 +124,7 @@ def select_input(state: dict, kind: str, path: str) -> tuple[dict, list[str]]:
 
 
 # ------------------------------------------------------------------ 여러 날짜 연속 정리
-def _natural(text: str) -> list:
-    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", text)]
-
-
-def _day_info(folder: Path, name: str, files: list[str]) -> dict | None:
+def _day_info(folder: Path, name: str, dirs: list[str], files: list[str]) -> dict | None:
     logs = {k: [f for f in files if f.lower().endswith(".csv") and is_raw_log(f, k)] for k in NAME_KEYS}
     if not any(logs.values()):
         return None
@@ -137,24 +134,19 @@ def _day_info(folder: Path, name: str, files: list[str]) -> dict | None:
             problems.append(f"{LABELS[kind]} 없음")
         elif len(found) > 1:
             problems.append(f"{LABELS[kind]} {len(found)}개 (하나만 있어야 함)")
+    if not problems and IMAGE_DIR in dirs and not any(f.startswith(IMAGE_RESULT_PREFIX) for f in files):
+        note = [f"{IMAGE_DIR} 미정리"]
+    else:
+        note = problems
     pick = {k: str(folder / v[0]) if len(v) == 1 else "" for k, v in logs.items()}
     return {"name": name, "folder": str(folder), "CA410": pick["CA410"], "LMK6": pick["LMK6"],
             "ready": not problems, "done": any(f.startswith(RESULT_PREFIX) for f in files),
-            "note": " · ".join(problems)}
+            "note": " · ".join(note)}
 
 
-def scan_days(root, depth: int = 2) -> list[dict]:
+def scan_days(root) -> list[dict]:
     """root 아래(월 폴더 → 날짜 폴더까지)에서 설비 CSV가 든 날짜 폴더 목록"""
-    root = Path(root)
-    days = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        rel = Path(dirpath).relative_to(root)
-        level = len(rel.parts)
-        dirnames[:] = [] if level >= depth else [d for d in dirnames if not d.startswith((SKIP_DIR_PREFIX, "."))]
-        info = _day_info(Path(dirpath), rel.as_posix() if level else root.name, filenames)
-        if info:
-            days.append(info)
-    return sorted(days, key=lambda d: _natural(d["name"]))
+    return scan_folders(root, _day_info)
 
 
 def _run_day(day: dict, opts: dict, process, detect_ld, log, progress) -> dict:
@@ -165,7 +157,7 @@ def _run_day(day: dict, opts: dict, process, detect_ld, log, progress) -> dict:
             log("데이터 검사: BU 값이 모두 같음 → LD 모델로 처리")
         res = process({**opts, "ca_path": day["CA410"], "lmk_path": day["LMK6"], "save_dir": day["folder"], "ld": ld},
                       log, progress)
-        error = res.get("db_error") or ""
+        error = " / ".join(e for e in (res.get("db_error"), res.get("image_error")) if e)
         return {**result, "ok": not error, "ld": ld, "out": res.get("out_path"), "db": res.get("db"), "error": error}
     except Exception as exc:                   # 한 날짜가 실패해도 다음 날짜는 계속
         log(f"❌ {day['name']} 실패: {exc}")
@@ -174,18 +166,4 @@ def _run_day(day: dict, opts: dict, process, detect_ld, log, progress) -> dict:
 
 def run_batch(days, opts: dict, process, detect_ld, log, on_day=None, progress=None, stop=None) -> list[dict]:
     """날짜 폴더를 차례로 정리. 결과는 각 날짜 폴더에 저장. on_day(순번, 전체, 결과)는 한 날짜가 끝날 때마다"""
-    results, total = [], len(days)
-    for i, day in enumerate(days, 1):
-        if stop and stop():
-            log("연속 정리를 중지했습니다.")
-            break
-        log(f"━━ [{i}/{total}] {day['name']} 시작 · 저장 폴더: {day['folder']}")
-        step = None
-        if progress:
-            def step(pct, text, _i=i, _name=day["name"]):
-                progress((_i - 1 + pct / 100) / total * 100, f"[{_i}/{total}] {_name} · {text}")
-        result = _run_day(day, opts, process, detect_ld, log, step)
-        results = [*results, result]
-        if on_day:
-            on_day(i, total, result)
-    return results
+    return run_days(days, lambda day, step: _run_day(day, opts, process, detect_ld, log, step), log, on_day, progress, stop)
