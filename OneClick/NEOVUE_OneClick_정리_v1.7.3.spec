@@ -9,14 +9,16 @@ import importlib.util
 
 # 실행 위치(현재 폴더)와 상관없이 spec 파일이 있는 폴더를 기준으로 경로를 잡는다
 project_dir = Path(SPECPATH).resolve()
+image_dir = project_dir.parent / "BU_LotID"     # v1.7.3: BU Image 함께 정리 (Tool B 처리 로직)
 common_dir = project_dir.parent / "common"   # v1.5: 공용 모듈(capability, charts, history_db)
 
 # 빌드 전 점검: 빠진 것이 있으면 exe를 만들지 않고 바로 이유를 알려준다
-_missing_files = [m + ".py" for m in ('capability', 'capability_sheet', 'charts', 'history_db', 'ui_style') if not (common_dir / (m + ".py")).exists()]
+_missing_files = [m + ".py" for m in ('batch', 'capability', 'capability_sheet', 'charts', 'eeprom', 'history_db', 'ui_style') if not (common_dir / (m + ".py")).exists()]
+_missing_files += [m + ".py" for m in ("BU_organize_one_click_v05", "bu_extra_sheets") if not (image_dir / (m + ".py")).exists()]
 if _missing_files:
-    raise SystemExit("[빌드 중단] common 폴더에 공용 모듈이 없습니다: " + ", ".join(_missing_files)
-                     + "\n  압축을 푼 neovue-bu-tools 폴더 구조(OneClick·Trend·common)를 그대로 두세요.")
-_missing_pkgs = [m for m in ("pandas", "openpyxl", "numpy", "matplotlib") if importlib.util.find_spec(m) is None]
+    raise SystemExit("[빌드 중단] common·BU_LotID 폴더에 모듈이 없습니다: " + ", ".join(_missing_files)
+                     + "\n  압축을 푼 neovue-bu-tools 폴더 구조(OneClick·BU_LotID·Trend·common)를 그대로 두세요.")
+_missing_pkgs = [m for m in ("pandas", "openpyxl", "numpy", "matplotlib", "PIL") if importlib.util.find_spec(m) is None]
 if _missing_pkgs:
     raise SystemExit("[빌드 중단] 이 파이썬에 설치되지 않은 패키지: " + ", ".join(_missing_pkgs)
                      + "\n  설치: python -m pip install " + " ".join(_missing_pkgs)
@@ -53,12 +55,14 @@ for source, target in (
 
 a = Analysis(
     ["One_click_정리.py"],
-    pathex=[str(project_dir), str(common_dir)],
+    pathex=[str(project_dir), str(common_dir), str(image_dir)],
     binaries=binaries,
     datas=datas,
     hiddenimports=["tkinter", "_tkinter", "pandas", "openpyxl", "numpy",
                    "matplotlib", "matplotlib.backends.backend_agg",
-                   "capability", "capability_sheet", "charts", "history_db", "ui_style"],
+                   "capability", "capability_sheet", "charts", "history_db", "ui_style",
+                   "oneclick_inputs", "oneclick_process", "oneclick_images", "oneclick_help", "PIL.Image",
+                   "BU_organize_one_click_v05", "bu_extra_sheets", "eeprom_dialog", "batch", "eeprom"],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
@@ -82,7 +86,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name="NEOVUE_OneClick_정리_v1.6.2",
+    name="NEOVUE_OneClick_정리_v1.7.3",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

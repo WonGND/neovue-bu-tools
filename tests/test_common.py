@@ -108,7 +108,7 @@ check(p2.with_name(p2.stem + ".backup.xlsx").exists(), "삭제 전 백업 파일
 # 공용 위치 합치기
 import os
 home = TMP / "home"
-os.environ["HOME"] = str(home)
+db.documents_dir = lambda: home          # Windows는 HOME을 보지 않음 → 실제 문서\BU_Tools DB를 건드리지 않게 직접 바꿈
 legacy = TMP / "exe_dir" / db.DB_NAME
 legacy.parent.mkdir(parents=True, exist_ok=True)
 legacy.unlink(missing_ok=True)

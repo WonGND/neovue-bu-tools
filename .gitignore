@@ -29,3 +29,5 @@ BU_TREND_settings.json
 BU_History_DB*.xlsx
 트렌드리포트_*.xlsx
 *.tmp.xlsx
+EEPROM_번지표.json
+neovue_bu_data_settings.json

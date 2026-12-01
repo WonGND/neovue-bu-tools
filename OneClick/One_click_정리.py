@@ -1,6 +1,5 @@
 import json
 import os
-import re
 import sys
 import threading
 import tkinter as tk
@@ -8,355 +7,39 @@ from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
-import pandas as pd
-from openpyxl import load_workbook
-
 # 공용 모듈(common/) 경로: 소스 실행 시 ../common, exe는 spec에서 함께 묶음
 _HERE = Path(__file__).resolve().parent
-for _p in (_HERE.parent / "common", _HERE / "common"):
+for _p in (_HERE.parent / "common", _HERE / "common", _HERE.parent / "BU_LotID", _HERE):
     if _p.exists() and str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-import capability_sheet  # noqa: E402
+import eeprom  # noqa: E402
 import history_db  # noqa: E402
+import oneclick_inputs as inputs  # noqa: E402
 import ui_style as ui  # noqa: E402
-from capability import is_constant, summary_line  # noqa: E402
+from batch import BatchDialog  # noqa: E402
+from eeprom_dialog import EepromDialog  # noqa: E402
+from oneclick_help import HELP  # noqa: E402
+from oneclick_images import with_images  # noqa: E402
+from oneclick_inputs import find_pair, sniff_kind  # noqa: E402,F401  (시험에서 oc.find_pair로 사용)
+from oneclick_process import VERSION, clean_df, detect_ld, process, read_df  # noqa: E402,F401
 
-VERSION = "v1.6.2"
 APP_TITLE = f"NEOVUE_OneClick_정리_{VERSION}"
 
-# [설정] 시간 포맷 및 기본 양식 경로
-TIME_FMT = "%Y.%m.%d %H:%M:%S"
 TEMPLATE_NAME = "양식_Daily data_BU설비_광학데이터_날짜.xlsx"   # v1.6: exe에 같이 묶고, exe 옆에 두면 그 파일을 우선
-DEFAULT_TEMPLATE_PATH = r"../../업무/00. 곽원용/01. PJT/2025/3. 12.9 inch_VDA129BLAC01/0. 양산 대응 폴더/Daily data 정리/양식_Daily data_BU설비_광학데이터_날짜.xlsx"
-SUPPORTED_TIME_FORMATS = (
-    "%Y.%m.%d %H:%M:%S",
-    "%Y-%m-%d %H:%M:%S",
-    "%Y/%m/%d %H:%M:%S",
-)
+DEFAULT_TEMPLATE_PATH = ("C:/Users/TOVIS/Desktop/업무/00. 곽원용/01. PJT/2025/3. 12.9 inch_VDA129BLAC01/"
+                         "0. 양산 대응 폴더/Daily data 정리/" + TEMPLATE_NAME)   # v1.7.0: 항상 이 양식 ('변경'으로 고른 때만 예외)
 SETTINGS_NAME = "OneClick_settings.json"
 DB_DEFAULT_NAME = "BU_History_DB.xlsx"
-
-# 시트별 선별 컬럼 정의
-CA_SELECTED_COLS = [
-    "Time", "Panel", "Panel_ID",
-    "Red_X", "Red_Y",
-    "Green_X", "Green_Y",
-    "Blue_X", "Blue_Y",
-    "White_SX", "White_SY", "White_LV",
-    "Black_LV", "EEPROM_59"
-]
-
-LMK_SELECTED_COLS = [
-    "Time", "Panel", "Panel_ID", "Judge",
-    "Black_Uniformity", "White_Uniformity"
-]
-
-TEMPLATE_START_ROW = 20
-TEMPLATE_MAPPING = {
-    'Red_X': 6, 'Red_Y': 7, 'Green_X': 8, 'Green_Y': 9, 'Blue_X': 10, 'Blue_Y': 11,
-    'White_SX': 13, 'White_SY': 14, 'White_LV': 15, 'Black_LV': 16,
-    'White_Uniformity': 19, 'Black_Uniformity': 20, 'EEPROM_59': 27
-}
-
 
 def app_base_dir() -> Path:
     return Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else _HERE
 
 
-# ---------------------------------------------------------------- 데이터 처리 (화면과 분리)
-# v1.6.1: EEPROM 값은 16진수 글자('06', '1B')라 숫자로 읽으면 앞 0이 사라짐 → 글자로 읽음
-_TEXT_COLS = {f"EEPROM_{i}": str for i in range(100)} | {"EEPROM_Verify": str}
-
-
-def _strip_text(df):
-    for c in df.columns:
-        if c in _TEXT_COLS:
-            df[c] = df[c].astype("string").str.strip().astype(object).where(df[c].notna(), None)
-    return df
-
-
-def read_df(path):
-    ext = os.path.splitext(path)[1].lower()
-    if ext == '.csv':
-        last_error = None
-        for encoding in ("utf-8-sig", "utf-8", "cp949", "euc-kr"):
-            try:
-                return _strip_text(pd.read_csv(path, encoding=encoding, dtype=_TEXT_COLS))
-            except UnicodeDecodeError as exc:
-                last_error = exc
-        raise last_error
-    return _strip_text(pd.read_excel(path, dtype=_TEXT_COLS))
-
-
-def clean_df(df):
-    df = df.copy()
-    # 시간 처리
-    if "Time" in df.columns:
-        df["Time_dt"] = pd.to_datetime(df["Time"], format=TIME_FMT, errors="coerce")
-        for fmt in SUPPORTED_TIME_FORMATS[1:]:
-            missing = df["Time_dt"].isna()
-            if not missing.any():
-                break
-            parsed = pd.to_datetime(df.loc[missing, "Time"], format=fmt, errors="coerce")
-            df.loc[missing, "Time_dt"] = parsed
-        df = df[df["Time_dt"].notna()]
-        df = df.sort_values("Time_dt")
-
-    # Panel_ID 기준 최신화
-    if "Panel_ID" in df.columns:
-        df["Panel_ID"] = df["Panel_ID"].astype(str).str.strip().str.replace(" ", "", regex=False).str.replace("-", "", regex=False).str.replace("_", "", regex=False)
-        df["Panel_ID"] = df["Panel_ID"].str.replace(".0", "", regex=False).str.upper()
-        df = df.drop_duplicates(subset=["Panel_ID"], keep="last")
-        df = df.sort_values("Panel_ID")
-
-    return df
-
-
-def sniff_kind(path) -> str | None:
-    """파일 열 이름으로 설비 종류 추정: 'CA410'(색좌표) / 'LMK6'(BU·WU) / None (v1.6: 칸을 바꿔 넣었는지 바로 알림)"""
-    try:
-        ext = os.path.splitext(path)[1].lower()
-        if ext == ".csv":
-            cols = None
-            for enc in ("utf-8-sig", "cp949"):
-                try:
-                    cols = pd.read_csv(path, nrows=0, encoding=enc).columns
-                    break
-                except UnicodeDecodeError:
-                    continue
-        else:
-            cols = pd.read_excel(path, nrows=0).columns
-    except Exception:
-        return None
-    cols = {str(c).strip() for c in (cols if cols is not None else [])}
-    if cols & {"White_Uniformity", "Black_Uniformity"}:
-        return "LMK6"
-    if cols & {"Red_X", "White_SX", "White_LV"}:
-        return "CA410"
-    return None
-
-
-# v1.6.1: 색좌표 파일 이름은 호기마다 다름 — 4호기 CA410DataLog, 3호기 LVDataLog
-NAME_KEYS = {"CA410": ("ca410", "lvdatalog"), "LMK6": ("lmk6",)}
-
-
-def find_pair(path, want: str) -> str | None:
-    """색좌표(CA410/LV) 파일을 고르면 같은 폴더에서 짝이 되는 LMK6 파일(또는 반대)을 찾음.
-    파일 이름의 날짜·접미사가 같은 것을 우선, 없으면 그 폴더에 하나뿐인 것"""
-    folder, name = os.path.split(path)
-    stem = os.path.splitext(name)[0]
-    key = re.sub(r"^(CA410|LMK6|LV)[_\- ]*(DataLog)?[_\- ]*", "", stem, flags=re.I)
-    keys = NAME_KEYS.get(want, (want.lower(),))
-    try:
-        cands = [os.path.join(folder, f) for f in sorted(os.listdir(folder))
-                 if f.lower().endswith((".csv", ".xlsx", ".xls")) and any(k in f.lower() for k in keys)]
-    except OSError:
-        return None
-    if key:
-        same = [c for c in cands if key.lower() in os.path.basename(c).lower()]
-        if len(same) == 1:
-            return same[0]
-    return cands[0] if len(cands) == 1 else None
-
-
-def detect_ld(lmk_path) -> bool:
-    """LMK6 DataLog의 BU(Black_Uniformity)가 전부 같은 값이면 LD 모델로 판단 (D3 B안)."""
-    if not lmk_path or not os.path.exists(lmk_path):
-        return False
-    try:
-        df = read_df(lmk_path)
-    except Exception:
-        return False
-    return "Black_Uniformity" in df.columns and is_constant(df["Black_Uniformity"])
-
-
-def save_individual_file(df, mode, save_dir):
-    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-    out_path = os.path.join(save_dir, f"{mode}_cleaned_{timestamp}.xlsx")
-    selected_cols = CA_SELECTED_COLS if mode == "CA410" else LMK_SELECTED_COLS
-    actual_cols = [c for c in selected_cols if c in df.columns]   # 실제 데이터에 있는 컬럼만 (에러 방지)
-    df_selected = df[actual_cols].copy()
-    with pd.ExcelWriter(out_path, engine="openpyxl") as writer:
-        df.to_excel(writer, sheet_name="Sheet1_All", index=False)
-        df_selected.to_excel(writer, sheet_name="Sheet2_Selected", index=False)
-    return out_path
-
-
-def _template_meta(ws):
-    cut = ws["R2"].value if ws["R2"].value else ""
-    code = ws["R3"].value if ws["R3"].value else ""
-    return str(cut).strip(), str(code).strip()
-
-
-def _cap_frame(df):
-    """공정능력 계산용 표: LotID, WU, BU, time(LMK 측정 시각 우선)"""
-    t = df["LMK_Time"] if "LMK_Time" in df else df.get("Time_dt")
-    if "Time_dt" in df and t is not None:
-        t = t.fillna(df["Time_dt"])
-    return pd.DataFrame({"LotID": df["Panel_ID"].values,
-                         "WU": pd.to_numeric(df.get("White_Uniformity"), errors="coerce").values,
-                         "BU": pd.to_numeric(df.get("Black_Uniformity"), errors="coerce").values,
-                         "time": pd.to_datetime(t).values})
-
-
-def _db_rows(df, cut_model, ld, ca_path, lmk_path):
-    t = df["LMK_Time"] if "LMK_Time" in df else df.get("Time_dt")
-    if "Time_dt" in df and t is not None:
-        t = t.fillna(df["Time_dt"])
-    num = lambda c: pd.to_numeric(df[c], errors="coerce") if c in df else None
-    rows = pd.DataFrame({
-        "LotID": df["Panel_ID"].values,
-        "모델명": cut_model,
-        "측정일시": pd.to_datetime(t).values,
-        "채널": df["Panel"].values if "Panel" in df else None,
-        "Red_X": num("Red_X"), "Red_Y": num("Red_Y"), "Green_X": num("Green_X"), "Green_Y": num("Green_Y"),
-        "Blue_X": num("Blue_X"), "Blue_Y": num("Blue_Y"),
-        "White_x": num("White_SX"), "White_y": num("White_SY"),
-        "White_LV": num("White_LV"), "Black_LV": num("Black_LV"),
-        "WU": num("White_Uniformity"), "BU": num("Black_Uniformity"),
-        "판정": df["Judge"].values if "Judge" in df else None,
-        "EEPROM_59": df["EEPROM_59"].astype(str).values if "EEPROM_59" in df else None,
-    })
-    rows["CR"] = pd.to_numeric(rows["White_LV"], errors="coerce") / pd.to_numeric(rows["Black_LV"], errors="coerce")
-    rows["모델코드"] = rows["LotID"].map(history_db.model_code)
-    rows["생산일"] = rows["LotID"].map(history_db.prod_date)
-    rows["LD"] = "Y" if ld else ""
-    rows["출처"] = f"Tool A {VERSION}"
-    rows["원본파일"] = " / ".join(os.path.basename(p) for p in (ca_path, lmk_path) if p)
-    rows["Tool"] = f"OneClick {VERSION}"
-    return rows
-
-
-def process(opts: dict, log=print, progress=None) -> dict:
-    """opts: ca_path, lmk_path, template_path, save_dir, make_individual, make_cpk, ld, append_db, db_path
-    progress(퍼센트, 단계 글자) — 화면 진행 표시용 (v1.6)"""
-    def step(pct, text):
-        if progress:
-            progress(pct, text)
-    ca_path, lmk_path = opts.get("ca_path") or "", opts.get("lmk_path") or ""
-    save_dir, temp_path = opts["save_dir"], opts.get("template_path") or ""
-    ld = bool(opts.get("ld"))
-    result = {"out_path": None, "caps": None, "db": None}
-    df_ca = df_lmk = None
-    if ca_path:
-        step(5, "색좌표 정리")
-        log("색좌표(CA410/LV) 데이터 정리 중...")
-        raw = read_df(ca_path)
-        df_ca = clean_df(raw)
-        log(f"   색좌표 {len(raw)}건 → {len(df_ca)}건 (중복 {len(raw) - len(df_ca)}건 제거)")
-    if lmk_path:
-        step(18, "LMK6 정리")
-        log("LMK6 데이터 정리 중...")
-        raw = read_df(lmk_path)
-        df_lmk = clean_df(raw)
-        log(f"   LMK6 {len(raw)}건 → {len(df_lmk)}건 (중복 {len(raw) - len(df_lmk)}건 제거)")
-
-    lmk_file = None
-    if opts.get("make_individual"):
-        step(30, "개별 정리 파일")
-        if df_ca is not None:
-            log("CA410 개별 정리 파일(2개 시트) 생성 중...")
-            res = save_individual_file(df_ca, "CA410", save_dir)
-            if not (ca_path and lmk_path):
-                result["out_path"] = res
-        if df_lmk is not None:
-            log("LMK6 개별 정리 파일(2개 시트) 생성 중...")
-            lmk_file = save_individual_file(df_lmk, "LMK6", save_dir)
-            if not (ca_path and lmk_path):
-                result["out_path"] = lmk_file
-
-    merged, wb, cut_model, code = None, None, "", ""
-    if ca_path and lmk_path:
-        if not os.path.exists(temp_path):
-            raise FileNotFoundError(f"양식 파일을 찾을 수 없습니다: {temp_path}")
-        if "Panel_ID" not in df_ca.columns or "Panel_ID" not in df_lmk.columns:
-            raise ValueError("CA410/LMK6 양쪽 모두 Panel_ID 컬럼이 필요합니다.")
-        step(45, "병합 · 양식 기입")
-        log("데이터 병합 중...")
-        lmk_subset = df_lmk[[c for c in ["Panel_ID", "Black_Uniformity", "White_Uniformity", "Judge", "Time_dt"]
-                             if c in df_lmk.columns]].rename(columns={"Time_dt": "LMK_Time"})
-        merged = pd.merge(df_ca, lmk_subset, on="Panel_ID", how="outer").sort_values("Panel_ID")
-        log("양식 기입 중...")
-        wb = load_workbook(temp_path)
-        ws = wb.active
-        cut_model, code = _template_meta(ws)
-        for i, row in enumerate(merged.itertuples(), start=TEMPLATE_START_ROW):
-            ws.cell(row=i, column=2, value=i - TEMPLATE_START_ROW + 1)
-            ws.cell(row=i, column=3, value=row.Panel_ID)
-            for attr, col in TEMPLATE_MAPPING.items():
-                if hasattr(row, attr):
-                    ws.cell(row=i, column=col, value=getattr(row, attr))
-
-    # ---- v1.5: 공정능력 시트 (BU/WU, LMK6 데이터가 있을 때)
-    base_df = merged if merged is not None else df_lmk
-    if opts.get("make_cpk") and base_df is not None and "White_Uniformity" in base_df.columns:
-        step(60, "공정능력(Cp/Cpk) 계산")
-        log(f"공정능력 계산 중... (LotID별 최신 1건, n = {len(base_df)}){' · LD 모델: BU 제외' if ld else ''}")
-        model = " ".join(x for x in (cut_model, code) if x) or history_db.model_code(base_df["Panel_ID"].iloc[0])
-        meta = {"model": model, "version": f"Tool A {VERSION}",
-                "source": " / ".join(os.path.basename(p) for p in (ca_path, lmk_path) if p)}
-        target_wb = wb
-        if target_wb is None:
-            if lmk_file:
-                target_wb = load_workbook(lmk_file)
-            else:
-                from openpyxl import Workbook
-                target_wb = Workbook()
-                target_wb.remove(target_wb.active)
-        caps = capability_sheet.write_sheet(target_wb, _cap_frame(base_df), ld, meta)
-        result["caps"] = caps
-        for c in caps.values():
-            log("   " + summary_line(c))
-            for w in c.warnings:
-                if not c.ld:
-                    log(f"   ⚠ {c.name}: {w}")
-        if wb is None:
-            if lmk_file:
-                target_wb.save(lmk_file)
-            else:
-                result["out_path"] = os.path.join(save_dir, f"공정능력_BU_WU_{datetime.now():%Y%m%d_%H%M%S}.xlsx")
-                target_wb.save(result["out_path"])
-
-    if wb is not None:
-        step(82, "엑셀 저장")
-        out_path = os.path.join(save_dir, f"Daily data 통합정리_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx")
-        wb.save(out_path)
-        result["out_path"] = out_path
-        log(f"✅ 통합 완료: {os.path.basename(out_path)}")
-        if opts.get("make_cpk") and result["caps"]:
-            log(f"   └ 시트 추가: {capability_sheet.SHEET_NAME}")
-
-    # ---- v1.5: 누적 DB 적재 (트렌드 리포트용, 측정 시각 포함)
-    if opts.get("append_db") and base_df is not None:
-        step(92, "누적 DB 적재")
-        try:
-            rows = _db_rows(base_df, cut_model, ld, ca_path, lmk_path)
-            added, skipped = history_db.append(opts["db_path"], rows)
-            result["db"] = (added, skipped)
-            log(f"누적 DB 적재: {added}행 추가" + (f", 이미 있는 {skipped}행 건너뜀" if skipped else ""))
-        except history_db.DBLockedError as exc:
-            log(f"⚠ 누적 DB 적재 실패: {exc}")
-            result["db_error"] = str(exc)
-    step(100, "완료")
-    return result
-
-
 # ---------------------------------------------------------------- 화면 (v1.6: 노트북 화면 대응 · 경로 기억 · 진행률)
 T = ui.T
-HELP = [
-    ("이 툴이 하는 일", ["색좌표(4호기 CA410DataLog · 3호기 LVDataLog)·LMK6(BU/WU) DataLog를 정리해 Daily data 양식에 채우고,",
-                     "공정능력(Cp/Cpk) 시트와 트렌드 리포트용 누적 DB까지 한 번에 만듭니다."]),
-    ("순서", ["① 색좌표 칸 '찾기'로 파일 선택 → 같은 폴더에 짝이 되는 LMK6 파일이 있으면 자동으로 채워짐",
-            "② 저장 폴더 확인 (처음 한 번 고르면 다음부터 기억)",
-            "③ 파란 'One-Click 정리 시작' → 버튼이 채워지며 진행률 표시 → '결과 파일 열기'"]),
-    ("칸 설명", ["양식 파일: exe 옆에 양식 엑셀을 두면 그 파일을 쓰고, 없으면 exe에 들어 있는 기본 양식을 씀",
-              "LD 모델: BU 값이 전부 같으면 자동 체크 (BU Cp/Cpk 제외)",
-              "누적 DB: 문서\\BU_Tools\\BU_History_DB.xlsx — 트렌드 리포트가 같은 파일을 씀"]),
-    ("자주 나는 문제", ["'파일이 열려 있어 저장할 수 없습니다' → 결과 엑셀이나 누적 DB를 엑셀에서 닫고 다시 실행",
-                   "'LMK6 파일로 보입니다' 안내 → CA410·LMK6 칸이 바뀌지 않았는지 확인",
-                   "WU -100(측정 이상값) 행은 Cp/Cpk에서 자동 제외되고 시트 4행에 표시"]),
-]
+
+BATCH_TEXT = "여러 날짜 연속 정리 (폴더에서 날짜 선택)"
 
 
 class OneClickApp:
@@ -370,6 +53,10 @@ class OneClickApp:
         self.last_saved_file = None
         self.last_saved_folder = None
         self._main_thread = threading.current_thread()
+        self._auto_inputs = frozenset()      # v1.7.0: 툴이 자동으로 채운 칸
+        self._ld_auto, self._ld_path = False, None
+        self._batch_running, self._batch_stop = False, False
+        ui.release_caret(root)
         self.settings_path = app_base_dir() / SETTINGS_NAME
         self.settings = self._load_settings()
         self.template_path = self.find_template()
@@ -385,7 +72,7 @@ class OneClickApp:
     # ---- 설정 저장 (각자 PC) — v1.6: 마지막 폴더·양식·저장 폴더도 기억
     def _load_settings(self):
         s = {"db_path": "", "db_merged": [], "make_cpk": True, "append_db": True,
-             "make_individual": True, "last_input_dir": "", "save_dir": "", "template_path": ""}
+             "make_individual": True, "make_images": True, "last_input_dir": "", "save_dir": "", "template_custom": ""}
         try:
             s.update(json.loads(self.settings_path.read_text(encoding="utf-8")))
         except (OSError, ValueError):
@@ -403,7 +90,8 @@ class OneClickApp:
     def _save_settings(self):
         self.settings.update({"db_path": self.ent_db.get().strip(), "make_cpk": self.var_cpk.get(),
                               "append_db": self.var_db.get(), "make_individual": self.var_make_individual.get(),
-                              "save_dir": self.ent_save.get().strip(), "template_path": self.ent_temp.get().strip()})
+                              "make_images": self.var_images.get(), "save_dir": self.ent_save.get().strip()})
+        self.settings.pop("template_path", None)      # v1.6이 남긴 exe 임시 폴더 경로는 쓰지 않음
         try:
             self.settings_path.write_text(json.dumps(self.settings, ensure_ascii=False, indent=2), encoding="utf-8")
         except OSError:
@@ -414,6 +102,7 @@ class OneClickApp:
         ent = ttk.Entry(parent)
         ent.grid(row=row, column=1, sticky="ew", padx=(10, 6), pady=4)
         ttk.Button(parent, text=button_text, command=command, width=7).grid(row=row, column=2, pady=4)
+        ui.show_tail(ent)
         return ent
 
     def setup_ui(self):
@@ -444,6 +133,9 @@ class OneClickApp:
         self.chk_individual = ttk.Checkbutton(c1, text="개별 정리 파일(Cleaned) 생성 (2개 시트 구성)",
                                               variable=self.var_make_individual)
         self.chk_individual.pack(anchor="w", pady=(8, 0))
+        self.var_images = tk.BooleanVar(value=bool(self.settings.get("make_images", True)))
+        ttk.Checkbutton(c1, text="BU Image도 함께 정리  —  LMK6와 같은 폴더의 BU Image (없으면 건너뜀)",
+                        variable=self.var_images).pack(anchor="w", pady=(4, 0))
 
         # ② 분석 옵션
         c2, _ = ui.card(body, "② 분석 옵션")
@@ -463,14 +155,24 @@ class OneClickApp:
         ttk.Label(opt, text="DB 위치", style="Cap.TLabel").grid(row=4, column=0, sticky="w", pady=(4, 0))
         self.ent_db = ttk.Entry(opt)
         self.ent_db.insert(0, self.settings.get("db_path", ""))
+        ui.show_tail(self.ent_db)
         self.ent_db.grid(row=4, column=1, sticky="ew", padx=(10, 6), pady=(4, 0))
         ttk.Button(opt, text="변경", command=self.browse_db, width=7).grid(row=4, column=2, pady=(4, 0))
+        ttk.Label(opt, text="EEPROM 번지", style="Cap.TLabel").grid(row=5, column=0, sticky="w", pady=(6, 0))
+        self.var_eeprom = tk.StringVar()
+        ttk.Label(opt, textvariable=self.var_eeprom, style="Note.TLabel").grid(
+            row=5, column=1, sticky="w", padx=(10, 6), pady=(6, 0))
+        ttk.Button(opt, text="설정", command=lambda: self.edit_eeprom_table(eeprom.file_info(self.ent_ca.get().strip())),
+                   width=7).grid(row=5, column=2, pady=(6, 0))
+        self._show_eeprom()
         opt.columnconfigure(1, weight=1)
 
         # 실행 버튼 (v1.6: 진행률이 버튼에 채워짐)
         self.btn_run = ui.ProgressButton(body, self.start_process, self.font, idle="▶  One-Click 정리 시작",
                                          running="정리 중", done="✓  정리 완료", bg=T["app"])
-        self.btn_run.pack(fill="x", pady=(0, 10))
+        self.btn_run.pack(fill="x", pady=(0, 6))
+        self.btn_batch = ttk.Button(body, text=BATCH_TEXT, command=self.start_batch)
+        self.btn_batch.pack(fill="x", pady=(0, 10))
 
         # ③ 결과 · 처리 로그
         c3, t3 = ui.card(body, "③ 결과 · 처리 로그", fill="both", expand=True)
@@ -490,12 +192,20 @@ class OneClickApp:
     # ---- LD 자동 감지 (D3 B안: 데이터 검사로 미리 체크, 사람은 확인)
     def update_ld_detection(self):
         path = self.ent_lmk.get().strip()
+        if path == self._ld_path:                # 같은 파일이면 다시 검사하지 않음 (직접 바꾼 체크 유지)
+            return
+        self._ld_path = path
         if detect_ld(path):
+            self._ld_auto = True
             self.var_ld.set(True)
             self.lbl_ld.config(text="ⓘ BU 값이 전부 같은 값입니다 (σ = 0) → LD 모델로 자동 선택했습니다. 아니면 체크를 해제하세요.")
             self.lbl_ld.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(2, 4))
             self.log("데이터 검사: BU 값이 모두 같음 → LD 모델로 자동 선택")
         else:
+            if self._ld_auto:                    # v1.7.0: 이전 날짜의 LD 자동 체크가 남지 않게
+                self.var_ld.set(False)
+                self.log("데이터 검사: BU 값이 서로 다름 → LD 모델 자동 선택 해제")
+            self._ld_auto = False
             self._hide_ld_note()
 
     def _hide_ld_note(self):
@@ -519,12 +229,10 @@ class OneClickApp:
         self.btn_open_f.config(state=state)
         self.btn_open_d.config(state=state)
 
-    # ---- 양식 파일 (v1.6: 기억한 경로 → exe 옆 → 예전 기본 경로 → exe에 들어 있는 기본 양식)
+    # ---- 양식 파일 (v1.7.0: '변경'으로 직접 고른 양식 → 정해진 경로 → exe 옆 → exe에 들어 있는 기본 양식)
     def find_template(self):
         base = app_base_dir()
-        cands = [self.settings.get("template_path") or "", str(base / TEMPLATE_NAME),
-                 os.path.normpath(os.path.join(str(base), DEFAULT_TEMPLATE_PATH)),
-                 os.path.normpath(os.path.join(os.path.dirname(str(base)), DEFAULT_TEMPLATE_PATH))]
+        cands = [self.settings.get("template_custom") or "", DEFAULT_TEMPLATE_PATH, str(base / TEMPLATE_NAME)]
         if getattr(sys, "frozen", False):
             cands.append(str(Path(getattr(sys, "_MEIPASS", "")) / TEMPLATE_NAME))
         for c in cands:
@@ -536,7 +244,7 @@ class OneClickApp:
         path = self.ent_temp.get()
         if path and os.path.exists(path):
             inside = getattr(sys, "frozen", False) and str(Path(getattr(sys, "_MEIPASS", ""))) in path
-            self.log(f"양식 파일: {os.path.basename(path)}" + (" (exe에 들어 있는 기본 양식)" if inside else ""))
+            self.log(f"양식 파일: {path}" + (" (⚠ 정해진 경로에 양식이 없어 exe에 들어 있는 기본 양식 사용)" if inside else ""))
         else:
             self.log("⚠ 양식 파일을 찾지 못했습니다. '변경'으로 양식 엑셀을 골라 주세요 (한 번 고르면 기억).")
 
@@ -556,31 +264,30 @@ class OneClickApp:
                                        filetypes=[("Data files", "*.csv *.xlsx *.xls")])
         if not p:
             return
-        self._set(entry, p)
         self.settings["last_input_dir"] = os.path.dirname(p)
-        if not self.ent_save.get():
-            self._set(self.ent_save, os.path.dirname(p))
+        # v1.7.0: 다른 날짜를 고르면 짝 파일·저장 폴더도 따라가고 로그에 남김
+        state = {"CA410": self.ent_ca.get().strip(), "LMK6": self.ent_lmk.get().strip(),
+                 "save_dir": self.ent_save.get().strip(), "auto": self._auto_inputs}
+        new, lines = inputs.select_input(state, name, p)
+        self._auto_inputs = new["auto"]
+        for ent, key in ((self.ent_ca, "CA410"), (self.ent_lmk, "LMK6"), (self.ent_save, "save_dir")):
+            if ent.get().strip() != new[key]:
+                self._set(ent, new[key])
+        for line in lines:
+            self.log(line)
         # v1.6: 칸을 바꿔 넣었는지 바로 확인
         kind = sniff_kind(p)
-        notes = []
+        notes = [line for line in lines if line.startswith("⚠")]
         if kind and kind != name:
-            lbl = {"CA410": "색좌표(CA410/LV)", "LMK6": "LMK6(BU/WU)"}
+            lbl = inputs.LABELS
             notes.append(f"ⓘ 고른 파일은 {lbl[kind]} 파일로 보입니다 ({lbl[name]} 칸). 칸이 바뀌지 않았는지 확인하세요.")
-        # v1.6: 짝 파일 자동 채우기
-        other, other_entry = ("LMK6", self.ent_lmk) if name == "CA410" else ("CA410", self.ent_ca)
-        if not other_entry.get().strip():
-            pair = find_pair(p, other)
-            if pair and sniff_kind(pair) in (other, None):
-                self._set(other_entry, pair)
-                self.log(f"같은 폴더에서 {other} 파일을 찾아 채웠습니다: {os.path.basename(pair)}")
         self._show_kind(" ".join(notes))
         self._save_settings()
         self.update_ld_detection()
 
     @staticmethod
     def _set(entry, value):
-        entry.delete(0, tk.END)
-        entry.insert(0, value)
+        ui.set_entry(entry, value)
 
     def browse_template(self):
         cur = self.ent_temp.get().strip()
@@ -588,6 +295,7 @@ class OneClickApp:
                                        filetypes=[("Excel files", "*.xlsx")])
         if p:
             self._set(self.ent_temp, p)
+            self.settings["template_custom"] = p
             self._save_settings()
             self.log(f"양식 파일 변경: {os.path.basename(p)} (다음 실행에도 기억)")
 
@@ -596,6 +304,7 @@ class OneClickApp:
         if p:
             self._set(self.ent_save, p)
             self._save_settings()
+            self.log(f"저장 폴더를 직접 설정했습니다: {p}")
 
     def browse_db(self):
         p = filedialog.asksaveasfilename(title="누적 DB 파일 위치", defaultextension=".xlsx",
@@ -603,6 +312,109 @@ class OneClickApp:
         if p:
             self._set(self.ent_db, p)
             self._save_settings()
+
+    # ---- 여러 날짜 연속 정리 (v1.7.0)
+    def start_batch(self):
+        if self._batch_running:
+            self._batch_stop = True
+            self.btn_batch.config(text="지금 날짜까지만 정리하고 중지합니다…", state="disabled")
+            return
+        if self.btn_run.state_ != "idle":
+            return
+        if not os.path.exists(self.ent_temp.get().strip()):
+            messagebox.showwarning("알림", "양식 파일을 찾을 수 없습니다.\n→ '변경'으로 양식 엑셀을 골라 주세요.")
+            return
+        last = self._initial_dir()
+        dlg = BatchDialog(self.root, os.path.dirname(last) if last else "", inputs.scan_days)
+        self.root.wait_window(dlg)
+        if not dlg.result:
+            return
+        table = self._eeprom_table(*[d["CA410"] for d in dlg.result])
+        if table is None:
+            return
+        self._save_settings()
+        opts = {"eeprom_table": table, "template_path": self.ent_temp.get().strip(), "make_individual": self.var_make_individual.get(),
+                "make_images": self.var_images.get(), "make_cpk": self.var_cpk.get(), "append_db": self.var_db.get(), "db_path": self.ent_db.get().strip()}
+        self._batch_running, self._batch_stop = True, False
+        self.btn_batch.config(text="연속 정리 중지 (지금 날짜까지만)")
+        self.btn_run.start()
+        self.status.set(f"연속 정리 0/{len(dlg.result)}")
+        self.log(f"여러 날짜 연속 정리 시작: {len(dlg.result)}일")
+        threading.Thread(target=self._run_batch, args=(dlg.result, opts), daemon=True).start()
+
+    def _run_batch(self, days, opts):
+        results = []
+        try:
+            results = inputs.run_batch(
+                days, opts, with_images(process), detect_ld, self.log, stop=lambda: self._batch_stop,
+                on_day=lambda i, n, r: self.root.after(0, self._day_done, i, n, r),
+                progress=lambda p, t: self.root.after(0, self.btn_run.progress, p, t))
+        except Exception as exc:
+            self.log(f"❌ 연속 정리 에러: {exc}")
+        self.root.after(0, self._batch_done, results, len(days))
+
+    def _day_done(self, i, n, r):
+        db = f" · DB {r['db'][0]:,}행 추가, {r['db'][1]:,}행 중복" if r["db"] else ""
+        self.log(f"🔔 [{i}/{n}] {r['name']} " + (f"정리 완료{db}" if r["ok"] else f"확인 필요: {r['error']}"))
+        self.status.set(f"연속 정리 {i}/{n} · {r['name']} {'완료' if r['ok'] else '확인 필요'}")
+        self.root.bell()
+        if r["out"]:
+            self.last_saved_file, self.last_saved_folder = r["out"], os.path.dirname(r["out"])
+            self.result_var.set(f"결과 파일: {r['name']} / {os.path.basename(r['out'])}")
+            self._set_result_buttons(True)
+
+    def _batch_done(self, results, total):
+        self._batch_running = False
+        self.btn_batch.config(text=BATCH_TEXT, state="normal")
+        bad = [r for r in results if not r["ok"]]
+        good = len(results) - len(bad)
+        self._finish(good == total, f"연속 정리 {good}/{total} 완료")
+        self.log(f"여러 날짜 연속 정리 끝: 완료 {good}일 · 확인 필요 {len(bad)}일 · 실행 안 함 {total - len(results)}일")
+        if bad:
+            messagebox.showwarning("연속 정리", "확인이 필요한 날짜가 있습니다.\n\n"
+                                   + "\n".join(f"• {r['name']}: {r['error']}" for r in bad))
+
+    # ---- EEPROM 번지표 (v1.7.2: 툴 안에서 편집)
+    def _load_eeprom(self):
+        """번지표를 읽음. 잘못된 파일이면 안내하고 None"""
+        try:
+            return eeprom.load_table(app_base_dir() / eeprom.TABLE_NAME)
+        except (OSError, ValueError) as exc:
+            self.log(f"❌ {exc}")
+            messagebox.showerror("EEPROM 번지표", str(exc))
+            return None
+
+    def _show_eeprom(self):
+        try:
+            table = eeprom.load_table(app_base_dir() / eeprom.TABLE_NAME)
+            text = " · ".join(f"{code} → {item['address']}" for code, item in sorted(table.items())[:3])
+            self.var_eeprom.set((text or "등록된 모델 없음") + (f" 외 {len(table) - 3}개" if len(table) > 3 else ""))
+        except (OSError, ValueError):
+            self.var_eeprom.set("⚠ 번지표 파일을 읽지 못했습니다")
+
+    def _eeprom_table(self, *ca_paths):
+        """실행에 쓸 번지표. 번지표에 없는 모델이 있으면 지금 입력할지 물어봄"""
+        table = self._load_eeprom()
+        if table is None:
+            return None
+        infos = [eeprom.file_info(p) for p in ca_paths if p]
+        info = {k: sorted({v for i in infos for v in i[k]}) for k in ("codes", "addresses")}
+        missing = eeprom.missing_models(info, table)
+        if missing and messagebox.askyesno(
+                "EEPROM 번지", f"번지표에 없는 모델입니다: {', '.join(missing)}\n\n지금 번지를 입력할까요?\n"
+                "(아니오: EEPROM 값을 비워 두고 진행)") and self.edit_eeprom_table(info):
+            return self._load_eeprom()
+        return table
+
+    def edit_eeprom_table(self, info) -> bool:
+        if self._load_eeprom() is None:
+            return False
+        dlg = EepromDialog(self.root, app_base_dir() / eeprom.TABLE_NAME, info)
+        self.root.wait_window(dlg)
+        if dlg.saved:
+            self._show_eeprom()
+            self.log(f"EEPROM 번지표를 저장했습니다: {self.var_eeprom.get()}")
+        return dlg.saved
 
     def start_process(self):
         # v1.5: 입력 검사를 화면 스레드에서 먼저 (v1.4.1의 '처리 중...' 버튼 고착 수정)
@@ -627,10 +439,13 @@ class OneClickApp:
         if self.var_cpk.get() and lmk_path and not self.var_ld.get() and detect_ld(lmk_path):
             if messagebox.askyesno("LD 모델 확인", "BU 값이 모두 같습니다 (σ = 0).\nLD 모델(BU 미측정)로 보입니다.\n\nBU Cp/Cpk를 계산에서 제외할까요?"):
                 self.var_ld.set(True)
+        table = self._eeprom_table(ca_path)
+        if table is None:
+            return
         self._save_settings()
-        opts = {"ca_path": ca_path, "lmk_path": lmk_path, "template_path": self.ent_temp.get().strip(),
+        opts = {"eeprom_table": table, "ca_path": ca_path, "lmk_path": lmk_path, "template_path": self.ent_temp.get().strip(),
                 "save_dir": save_dir, "make_individual": self.var_make_individual.get(),
-                "make_cpk": self.var_cpk.get(), "ld": self.var_ld.get(),
+                "make_images": self.var_images.get(), "make_cpk": self.var_cpk.get(), "ld": self.var_ld.get(),
                 "append_db": self.var_db.get(), "db_path": self.ent_db.get().strip()}
         self.btn_run.start()
         self.status.set("처리 중")
@@ -638,12 +453,12 @@ class OneClickApp:
 
     def run(self, opts):
         try:
-            result = process(opts, self.log, progress=lambda p, t: self.root.after(0, self.btn_run.progress, p, t))
+            result = with_images(process)(opts, self.log, progress=lambda p, t: self.root.after(0, self.btn_run.progress, p, t))
             out_path = result.get("out_path")
             if out_path:
                 self.last_saved_file = out_path
                 self.last_saved_folder = opts["save_dir"]
-                self.root.after(0, self._done, out_path, result.get("db_error"))
+                self.root.after(0, self._done, out_path, result)
             else:
                 self.log("⚠ 작업은 완료되었으나 생성된 파일이 없습니다 (옵션 확인).")
                 self.root.after(0, self._finish, False, "완료 (생성 파일 없음)")
@@ -656,11 +471,15 @@ class OneClickApp:
         self.btn_run.finish(ok)
         self.status.set(status)
 
-    def _done(self, out_path, db_error=None):
+    def _done(self, out_path, result):
+        db_error, image_error, image_out = result.get("db_error"), result.get("image_error"), result.get("image_out")
         # v1.6: 완료 팝업 대신 버튼 '✓ 정리 완료' + 결과 파일 이름 표시 (DB 적재 실패만 알림)
         self._set_result_buttons(True)
-        self.result_var.set(f"결과 파일: {os.path.basename(out_path)}")
-        self._finish(True, "완료")
+        names = [os.path.basename(p) for p in (out_path, image_out) if p]
+        self.result_var.set(f"결과 파일: {' · '.join(names)}")
+        self._finish(not image_error, "확인 필요" if image_error else "완료")
+        if image_error:
+            messagebox.showwarning("BU Image", "데이터 정리는 끝났지만 BU Image는 정리하지 못했습니다.\n\n" + image_error)
         if db_error:
             messagebox.showwarning("누적 DB", "정리 파일은 만들었지만 누적 DB에는 넣지 못했습니다.\n\n" + db_error
                                    + "\n\n→ DB 파일을 엑셀에서 닫고 같은 파일로 다시 실행하면 DB에만 추가됩니다 (중복은 자동 제외).")
