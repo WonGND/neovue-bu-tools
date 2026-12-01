@@ -1,4 +1,4 @@
-"""NEOVUE BU 트렌드 리포트 v0.8 — 측정일·이벤트 한 표 · 파일 끌어놓기/선택 → 이벤트 지정 · 트렌드 리포트
+"""NEOVUE BU 트렌드 리포트 v0.8.2 — 측정일·이벤트 한 표 · 파일 끌어놓기/선택 → 이벤트 지정 · 트렌드 리포트
 
 v0.3: NEOVUE 이름 · 리포트 '엑셀 열기'·'폴더 열기' 버튼 · 변화 감지 설명 보강 · 공용 화면 스타일
 v0.4: 리포트 시트 배치 개선 (요약 핵심 그림 · 미시 접기)
@@ -6,6 +6,8 @@ v0.5: WU -100 제외·알람 · 색좌표 확대 그림 · 측정일별 색좌�
 v0.6: 측정일을 끌어서 이벤트로 옮기기 · 되돌리기 · 이벤트 수정 즉시 반영(메모리, 저장은 뒤에서) · 리포트 진행률
 v0.7: 노트북 화면 대응(스크롤) · 리포트 자동 저장 · 지표 선택 기억 · DB 표시 정리 · 사용법 · 쉬운 오류 문구
 v0.8: 리포트 가독성 — 요약 한 화면 폭 · 그래프 주제별 구역 · 이벤트 색 통일 · 미시는 표 먼저
+v0.8.1: Tool A가 넣은 행을 되돌리기·저장이 덮어쓰던 문제 수정 · Tool A 적재분 자동 표시
+v0.8.2: 누적 DB의 EEPROM 열을 값·번지로 나눔 (예전 DB는 읽을 때 자동 전환)
 
 v0.2 변경 (사용자 피드백)
 - 이벤트 관리 표와 업로드 표를 '측정일 · 이벤트' 한 표로 합침. 기간·날짜 입력 없음
@@ -46,6 +48,7 @@ SETTINGS_NAME = "BU_TREND_settings.json"
 T = ui.T
 METRICS = ("BU·WU", "White 휘도·CR", "White x/y")
 UNASSIGNED = "미지정"
+POLL_MS = 2000                     # DB 파일이 바뀌었는지 확인하는 간격
 
 
 def app_base_dir() -> Path:
@@ -298,13 +301,15 @@ class DBSaver:
         self._cv = threading.Condition()
         self._job = None
         self._busy = False
+        self._own = None                          # (경로, 내가 마지막으로 저장한 파일 시각)
         threading.Thread(target=self._run, daemon=True).start()
 
-    def save(self, path, data, events, backup=False):
+    def save(self, path, data, events, backup=False, expected=None):
+        """expected: 이 데이터를 읽었을 때의 파일 시각. 그사이 다른 프로그램이 바꿨으면 저장하지 않음"""
         with self._cv:
             if self._job is not None and self._job[3]:
                 backup = True                     # 아직 못 한 백업 요청은 유지
-            self._job = (str(path), data.copy(), events.copy(), backup)
+            self._job = (str(path), data.copy(), events.copy(), backup, expected)
             self._cv.notify_all()
 
     def pending(self) -> bool:
@@ -319,14 +324,17 @@ class DBSaver:
         while True:
             with self._cv:
                 self._cv.wait_for(lambda: self._job is not None)
-                path, data, events, backup = self._job
+                path, data, events, backup, expected = self._job
                 self._job, self._busy = None, True
             err, mtime = None, None
             try:
+                if db.file_stamp(path) not in (expected, self._own[1] if self._own and self._own[0] == path else expected):
+                    raise db.DBChangedError("저장하기 직전에 Tool A(OneClick) 등 다른 프로그램이 DB를 바꿨습니다.")
                 if backup:
                     db.backup(path)
                 db.save(path, data, events)
                 mtime = os.path.getmtime(path)
+                self._own = (path, mtime)
             except Exception as exc:              # 엑셀에서 DB가 열려 있는 경우 등
                 err = exc
             with self._cv:
@@ -379,6 +387,7 @@ class TrendApp:
         self._build()
         self._enable_drop()
         self.refresh(reload=True)
+        root.after(POLL_MS, self._poll_loop)
         root.protocol("WM_DELETE_WINDOW", self._on_close)
         if self._migrate_msg:
             root.after(300, lambda: messagebox.showinfo("누적 DB 위치", self._migrate_msg))
@@ -543,27 +552,45 @@ class TrendApp:
     # ---------------------------------------------------------------- 표
     # ---------------------------------------------------------------- DB (v0.6: 처음 한 번 읽고 이후는 메모리)
     def _file_mtime(self):
+        return db.file_stamp(self.db_path)
+
+    def _poll_loop(self):
         try:
-            return os.path.getmtime(self.db_path)
-        except OSError:
-            return None
+            self._poll()
+        finally:
+            self.root.after(POLL_MS, self._poll_loop)
+
+    def _poll(self):
+        """열려 있는 동안 Tool A가 DB에 넣은 행을 화면에 자동 반영 (작업·끌기·창 열림 중에는 다음 번에)"""
+        if self.busy or self._drag or self._unsaved or self.root.grab_current() or not self._external_change():
+            return
+        before = len(self.data)
+        if self._load_disk(quiet=True):
+            self._render()
+            self.log(f"DB가 바뀌어 다시 읽었습니다 ({before:,}행 → {len(self.data):,}행)")
+
+    def _save_async(self, backup=False):
+        self.saver.save(self.db_path, self.data, self.events, backup=backup, expected=self._disk_mtime)
 
     def _external_change(self) -> bool:
         """다른 프로그램(Tool A 등)이 DB 파일을 바꿨는지 — 내가 저장 중이면 비교하지 않음"""
         return not self.saver.pending() and self._file_mtime() != self._disk_mtime
 
-    def _load_disk(self) -> bool:
+    def _load_disk(self, quiet=False) -> bool:
+        stamp = self._file_mtime()                 # 읽기 전 시각: 읽는 도중 바뀌면 다음 확인 때 다시 읽음
         try:
             data, events = db.load(self.db_path)
             if len(events) and (events["구분"] != "묶음").any():          # v0.1 기간 이벤트 → 묶음으로 1회 전환
                 data, events, n = db.migrate_period_events(data, events)
                 db.save(self.db_path, data, events)
+                stamp = self._file_mtime()
                 self.log(f"v0.1 기간 이벤트를 날짜 묶음으로 전환했습니다 ({n:,}행)")
         except db.DBLockedError as exc:
-            messagebox.showerror("DB 오류", str(exc))
+            if not quiet:
+                messagebox.showerror("DB 오류", str(exc))
             return False
         self.data, self.events = data, db.ensure_events(data, events)
-        self._disk_mtime = self._file_mtime()
+        self._disk_mtime = stamp
         self._unsaved = False
         self._undo.clear()
         self.btn_undo.config(state="disabled")
@@ -589,10 +616,17 @@ class TrendApp:
         self.btn_undo.config(state="normal")
         self.data, self.events = data, db.ensure_events(data, events)
         self._render()
-        self.saver.save(self.db_path, self.data, self.events, backup=backup)
+        self._save_async(backup)
         self.log(done_msg + "  · 저장 중…")
 
     def _saved(self, err, mtime):
+        if isinstance(err, db.DBChangedError):      # 덮어쓰지 않고 최신 DB를 다시 읽음
+            if self._load_disk():
+                self._render()
+            self.log("⚠ DB가 바뀌어 방금 수정은 저장하지 않고 최신 내용을 다시 읽었습니다")
+            messagebox.showwarning("DB가 바뀌었습니다", f"{err}\n\n새로 들어온 데이터를 지키기 위해 방금 수정은 저장하지 않고 "
+                                   "최신 내용을 다시 읽었습니다.\n→ 화면을 확인한 뒤 다시 수정해 주세요.")
+            return
         if err:
             self._unsaved = True
             self.log("⚠ DB 저장 실패 — 화면 변경은 남아 있음 (DB를 엑셀에서 닫으면 다음 수정 때 함께 저장)")
@@ -608,10 +642,16 @@ class TrendApp:
     def undo(self):
         if not self._undo or self.busy:
             return
+        if self._external_change():                 # 옛 화면을 저장하면 Tool A가 넣은 행이 사라짐
+            if self._load_disk():
+                self._render()
+            messagebox.showwarning("되돌리기", "그사이 Tool A(OneClick) 등이 DB를 바꿔서 되돌리지 않았습니다.\n"
+                                   "새로 들어온 데이터를 지키기 위해 최신 내용을 다시 읽었습니다.")
+            return
         self.data, self.events = self._undo.pop()
         self.btn_undo.config(state="normal" if self._undo else "disabled")
         self._render()
-        self.saver.save(self.db_path, self.data, self.events)
+        self._save_async()
         self.log("되돌렸습니다  · 저장 중…")
 
     def _on_close(self):
@@ -913,7 +953,7 @@ class TrendApp:
         self.btn_undo.config(state="normal")
         self.data, self.events = new
         self._render()
-        self.saver.save(self.db_path, self.data, self.events)
+        self._save_async()
         where = f"이벤트 '{label}'" if label else UNASSIGNED
         msg = f"{n_files}개 파일 → {where}\n새로 추가 {total['added']:,}건"
         if total["skipped"]:

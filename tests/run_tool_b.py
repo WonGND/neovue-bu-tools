@@ -1,4 +1,4 @@
-"""Tool B v0.8 시험 (화면 없이): 시험용 BU/WU 이미지 + 측정 CSV → crop_report.xlsx
+"""Tool B v0.9.1 시험 (화면 없이): 시험용 BU/WU 이미지 + 측정 CSV → BU_Image 정리_날짜_시간.xlsx
 사용: python run_tool_b.py <testdata 폴더> <출력 폴더>
 1) 결과 시트는 v0.5와 같은지 (v0.5 = git 이전 버전 코드로 같은 입력 실행해서 비교)
 2) 공정능력 시트: 판정 = 측정 CSV 전체, 정리본 = 이미지 있는 LotID → Tool A와 같은 계산 값
@@ -54,7 +54,7 @@ res = tb.run_pipeline(img_root, data_root, 12, 20)
 x = Path(res["excel_path"])
 wb = load_workbook(x)
 print("시트:", wb.sheetnames)
-assert wb.sheetnames == ["결과", "공정능력_BU_WU"]
+assert wb.sheetnames == ["NG", "결과", "공정능력_BU_WU", "누락"]
 ws = wb["공정능력_BU_WU"]
 table = [[ws.cell(r, c).value for c in range(2, 13)] for r in range(6, 10)]
 for t in table:
@@ -110,7 +110,7 @@ print('IMGS', len(ws._images))
 
 # 2) 공정능력 시트 끄기
 res = tb.run_pipeline(img_root, data_root, 12, 20, make_capability=False)
-assert load_workbook(res["excel_path"]).sheetnames == ["결과"]
+assert load_workbook(res["excel_path"]).sheetnames == ["NG", "결과", "누락"]
 print("공정능력 시트 끄기 OK")
 
 # 3) LD 모델
@@ -134,8 +134,8 @@ def run_quiet(*a, **k):
 
 def snapshot(img_root_):
     out = {}
-    for sub in ("_LotID_latest_v1", "_LotID_latest_v1_cropped_v1"):
-        d = img_root_.parent / f"{img_root_.name}{sub}"
+    for sub in ("BU_Image 정리_이미지",):
+        d = img_root_.parent / sub
         for f in sorted(d.rglob("*")):
             if f.is_file() and f.name not in ("crop_report.xlsx", tb.CROP_CACHE_NAME):
                 out[sub + "/" + str(f.relative_to(d))] = hashlib.md5(f.read_bytes()).hexdigest()
@@ -143,17 +143,25 @@ def snapshot(img_root_):
 
 
 def report(img_root_):
-    x_ = img_root_.parent / f"{img_root_.name}_LotID_latest_v1_cropped_v1" / "crop_report.xlsx"
+    x_ = max(img_root_.parent.glob(f"{tb.RESULT_PREFIX}*.xlsx"), key=lambda f: f.stat().st_mtime_ns)   # 가장 최근 결과
     ws_ = load_workbook(x_)["결과"]
     return [[c.value for c in r] for r in ws_.iter_rows()], [hashlib.md5(i._data()).hexdigest() for i in ws_._images]
 
 
 img_root, data_root, rows, pick = make_case("A_0418", 60, seed=5)
+originals = {f: hashlib.md5(f.read_bytes()).hexdigest() for f in img_root.rglob("*.png")}
 _, log1 = run_quiet(img_root, data_root, 12, 20)
 first, rep1 = snapshot(img_root), report(img_root)
 _, log2 = run_quiet(img_root, data_root, 12, 20)
-assert "새로 복사 0개" in log2 and "새로 자름 0개" in log2, log2
+assert "새로 자름 0개" in log2, log2
+assert not (img_root.parent / f"{img_root.name}_LotID_latest_v1").exists(), "v0.9.1: 복사 폴더를 만들지 않음"
 assert snapshot(img_root) == first and report(img_root) == rep1, "재실행 결과가 처음과 다름"
+assert {f: hashlib.md5(f.read_bytes()).hexdigest() for f in img_root.rglob("*.png")} == originals, "원본 이미지는 그대로"
+try:
+    tb.crop_images(img_root, img_root, 12, 20)
+    raise SystemExit("원본 폴더를 결과 폴더로 쓰면 막아야 함")
+except ValueError:
+    pass
 # 이미지 1장 바꾸고, Lot 하나 빼고, 다시 실행 → 바뀐 것만 처리, 뺀 Lot은 결과에서도 사라짐
 lot_dirs = sorted(d for d in img_root.iterdir() if d.is_dir())
 gone = lot_dirs[0].name
@@ -163,7 +171,7 @@ im = Image.new("RGB", (200, 120), "black")
 ImageDraw.Draw(im).rectangle([10, 10, 150, 100], fill=(70, 70, 70))
 im.save(im_path)
 _, log3 = run_quiet(img_root, data_root, 12, 20)
-assert "새로 복사 1개" in log3 and "새로 자름 1개" in log3, log3
+assert "새로 자름 1개" in log3, log3
 fresh_root = OUT / "A_0418_fresh" / "BU Image"
 shutil.copytree(img_root, fresh_root)
 run_quiet(fresh_root, data_root, 12, 20)
@@ -174,8 +182,10 @@ assert not any(gone in k for k in snapshot(img_root)), "뺀 Lot 결과가 남아
 _, log4 = run_quiet(img_root, data_root, 12, 10)
 assert "재사용" not in log4, log4
 # 측정 CSV는 결과 폴더(이미지 수천 장)를 훑지 않음 — 결과 폴더에 LMK6 CSV를 넣어도 개수 그대로
-shutil.copy(data_root / "LMK6DataLog.csv", img_root.parent / "BU Image_LotID_latest_v1" / "LMK6DataLog.csv")
+old_copy = img_root.parent / "BU Image_LotID_latest_v1"            # 이전 버전이 남긴 복사 폴더
+old_copy.mkdir()
+shutil.copy(data_root / "LMK6DataLog.csv", old_copy / "LMK6DataLog.csv")
 _, log5 = run_quiet(img_root, img_root.parent, 12, 10)
 assert "대상 파일: 1개" in log5, [l for l in log5.splitlines() if "CSV" in l]
 print("v0.8 증분 처리 OK — 재실행 0장 처리 · 바뀐 1장만 · 새로 만든 결과와 같음 · 설정 바꾸면 전부 다시")
-print("Tool B v0.8 시험 통과")
+print("Tool B v0.9.1 시험 통과")
