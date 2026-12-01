@@ -16,6 +16,7 @@ for _p in (_HERE.parent / "common", _HERE / "common", _HERE.parent / "BU_LotID",
 import eeprom  # noqa: E402
 import history_db  # noqa: E402
 import oneclick_inputs as inputs  # noqa: E402
+import oneclick_models as models  # noqa: E402
 import ui_style as ui  # noqa: E402
 from batch import BatchDialog  # noqa: E402
 from eeprom_dialog import EepromDialog  # noqa: E402
@@ -332,8 +333,11 @@ class OneClickApp:
         table = self._eeprom_table(*[d["CA410"] for d in dlg.result])
         if table is None:
             return
+        ok, db_model = self._db_model(self.ent_temp.get().strip(), [(d["name"], (d["CA410"], d["LMK6"])) for d in dlg.result])
+        if not ok:
+            return
         self._save_settings()
-        opts = {"eeprom_table": table, "template_path": self.ent_temp.get().strip(), "make_individual": self.var_make_individual.get(),
+        opts = {"eeprom_table": table, "db_model": db_model, "template_path": self.ent_temp.get().strip(), "make_individual": self.var_make_individual.get(),
                 "make_images": self.var_images.get(), "make_cpk": self.var_cpk.get(), "append_db": self.var_db.get(), "db_path": self.ent_db.get().strip()}
         self._batch_running, self._batch_stop = True, False
         self.btn_batch.config(text="연속 정리 중지 (지금 날짜까지만)")
@@ -406,6 +410,27 @@ class OneClickApp:
             return self._load_eeprom()
         return table
 
+    # ---- 다른 모델 확인 (v1.7.6)
+    def _db_model(self, template, days) -> tuple[bool, str]:
+        """days = [(날짜 이름, 파일 경로들)]. → (계속할지, 누적 DB에 남길 모델 코드 · 빈 글자 = 모두 넣음)"""
+        if not self.var_db.get():
+            return True, ""
+        code = models.template_code(template)
+        found = [(name, models.find_other(paths, code)) for name, paths in days]
+        found = [(name, other) for name, other in found if other]
+        if not found:
+            return True, ""
+        code = code or models.base_code(models.all_lots(p for _, paths in days for p in paths), "")
+        shown = [f"• {name + ': ' if name else ''}{models.summary(other)}" for name, other in found]
+        more = [f"… 외 {len(shown) - 10}일"] if len(shown) > 10 else []
+        answer = messagebox.askyesnocancel(
+            "다른 모델 확인", f"기준 모델({code})과 다른 LotID가 있습니다.\n\n" + "\n".join(shown[:10] + more)
+            + "\n\n누적 DB에서 제외할까요?\n(예: 제외하고 진행 · 아니요: 모두 넣고 진행 · 취소: 실행 안 함)\n"
+            "※ Daily data 엑셀과 공정능력에는 그대로 들어갑니다.", icon="warning")
+        result = {True: "누적 DB에서 제외", False: "모두 누적 DB에 넣음", None: "실행 취소"}[answer]
+        self.log(f"⚠ 다른 모델 LotID {sum(sum(o.values()) for _, o in found):,}개 → {result}")
+        return answer is not None, code if answer else ""
+
     def edit_eeprom_table(self, info) -> bool:
         if self._load_eeprom() is None:
             return False
@@ -442,8 +467,11 @@ class OneClickApp:
         table = self._eeprom_table(ca_path)
         if table is None:
             return
+        ok, db_model = self._db_model(self.ent_temp.get().strip(), [("", (ca_path, lmk_path))])
+        if not ok:
+            return
         self._save_settings()
-        opts = {"eeprom_table": table, "ca_path": ca_path, "lmk_path": lmk_path, "template_path": self.ent_temp.get().strip(),
+        opts = {"eeprom_table": table, "db_model": db_model, "ca_path": ca_path, "lmk_path": lmk_path, "template_path": self.ent_temp.get().strip(),
                 "save_dir": save_dir, "make_individual": self.var_make_individual.get(),
                 "make_images": self.var_images.get(), "make_cpk": self.var_cpk.get(), "ld": self.var_ld.get(),
                 "append_db": self.var_db.get(), "db_path": self.ent_db.get().strip()}
